@@ -104,6 +104,14 @@ backend_main.py   FastAPI service
 
 ---
 
+## John Deere Operations Center
+
+A dry-run-first push of Gangamai plot boundaries and predicted-CCS harvest rank into a test organization. OAuth callback is `/api/oem/jd/callback`. Setup, the Render env vars, and the write command are in [docs/john_deere.md](docs/john_deere.md).
+
+```bash
+python ml/john_deere_oc.py --limit 1 --sample 1
+```
+
 ## Not connected in this build
 
 No satellite, SAR, weather or laboratory feed is wired in. Soil moisture and

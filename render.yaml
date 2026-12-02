@@ -37,3 +37,15 @@ services:
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
         sync: false
+      - key: JD_CLIENT_ID
+        sync: false
+      - key: JD_CLIENT_SECRET
+        sync: false
+      - key: JD_PUSH_TOKEN
+        sync: false
+      - key: JD_REDIRECT_URI
+        value: https://ikshuvruddhi.onrender.com/api/oem/jd/callback
+      - key: JD_API_BASE
+        sync: false
+      - key: JD_SCOPES
+        value: ag3 offline_access
