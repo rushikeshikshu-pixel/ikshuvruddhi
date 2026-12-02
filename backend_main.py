@@ -23,7 +23,7 @@ import threading
 import time
 from collections import defaultdict
 from fastapi import FastAPI, Query, HTTPException, Body, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import List, Dict, Any, Optional
@@ -1250,6 +1250,116 @@ def cce_smart_sampling_endpoint(village: str = Query("ALL", description="Gram Pa
     Generates statistically stratified CCE (Crop Cutting Experiment) sampling points across High, Medium, and Low vigor strata to eliminate surveyor bias under YES-TECH.
     """
     return generate_cce_smart_sampling(village=village, sample_size=sample_size)
+
+
+# ── John Deere Operations Center (OAuth + dry-run-first Gangamai push) ────────
+from ml.john_deere_oc import (
+    DeereApiError,
+    OAuthError,
+    PushRefused,
+    build_authorize_redirect,
+    connection_status,
+    connections_redirect_for,
+    failure_html,
+    finish_oauth_callback,
+    push_gangamai,
+    push_token_matches,
+    read_token,
+    success_html,
+)
+
+
+class JohnDeerePushRequest(BaseModel):
+    org_id: Optional[str] = None
+    execute: bool = False
+    limit: Optional[int] = None
+    sample: int = 2
+
+
+def _jd_session():
+    import requests
+    return requests.Session()
+
+
+@app.get("/api/oem/jd/connect")
+def jd_connect():
+    """Redirect the browser to John Deere's authorization-code endpoint."""
+    try:
+        return RedirectResponse(build_authorize_redirect(), status_code=302)
+    except OAuthError as exc:
+        return HTMLResponse(failure_html(str(exc)), status_code=500)
+
+
+@app.get("/api/oem/jd/callback")
+def jd_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+    error_description: Optional[str] = None,
+):
+    """Exchange the authorization code. Tokens stay in the server-side store."""
+    try:
+        result = finish_oauth_callback(
+            code,
+            state,
+            _jd_session(),
+            error=error,
+            error_description=error_description,
+        )
+    except (OAuthError, DeereApiError) as exc:
+        return HTMLResponse(failure_html(str(exc)), status_code=400)
+    if result.get("connections_redirect"):
+        return RedirectResponse(result["connections_redirect"], status_code=302)
+    return HTMLResponse(success_html())
+
+
+@app.get("/api/oem/jd/connected")
+def jd_connected():
+    """Landing page after the organization-connections consent step."""
+    return HTMLResponse(success_html())
+
+
+@app.get("/api/oem/jd/status")
+def jd_status():
+    """Connection status. Never includes tokens or the client secret."""
+    session = _jd_session() if read_token() else None
+    return connection_status(session)
+
+
+@app.get("/api/oem/jd/connections")
+def jd_connections():
+    """Send the browser to Deere's organization consent screen when it is still required."""
+    if not read_token():
+        return HTMLResponse(failure_html("Connect the Deere account first."), status_code=400)
+    try:
+        target = connections_redirect_for(_jd_session())
+    except (OAuthError, DeereApiError) as exc:
+        return HTMLResponse(failure_html(str(exc)), status_code=502)
+    if not target:
+        return HTMLResponse(success_html())
+    return RedirectResponse(target, status_code=302)
+
+
+@app.post("/api/oem/jd/push")
+def jd_push(req: JohnDeerePushRequest, request: Request):
+    """Dry-run by default. execute=true also needs org_id and X-Ikshu-Push-Token."""
+    if req.execute and not push_token_matches(request.headers.get("x-ikshu-push-token")):
+        raise HTTPException(
+            status_code=403,
+            detail="Set JD_PUSH_TOKEN and send it in the X-Ikshu-Push-Token header to write to Operations Center.",
+        )
+    try:
+        return push_gangamai(
+            org_id=req.org_id,
+            execute=req.execute,
+            limit=req.limit,
+            sample=req.sample,
+            session=_jd_session() if req.execute else None,
+        )
+    except PushRefused as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except (OAuthError, DeereApiError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
 
 
 # Static file serving for web dashboard and assets
