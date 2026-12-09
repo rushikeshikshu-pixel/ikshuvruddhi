@@ -1252,6 +1252,18 @@ def cce_smart_sampling_endpoint(village: str = Query("ALL", description="Gram Pa
     return generate_cce_smart_sampling(village=village, sample_size=sample_size)
 
 
+# John Deere Operations Center SANDBOX connector (ticket 4703312). Optional: needs `chidflow` and Pillow
+# (see integrations/johndeere_caneos/README.md); the rest of the API is unaffected when they are missing.
+try:
+    from integrations.johndeere_caneos.routes import router as deere_router
+
+    app.include_router(deere_router)
+except ImportError as _deere_exc:  # pragma: no cover
+    import logging
+
+    logging.getLogger(__name__).warning("John Deere connector not mounted: %s", _deere_exc)
+
+
 # Static file serving for web dashboard and assets
 from fastapi.staticfiles import StaticFiles
 
