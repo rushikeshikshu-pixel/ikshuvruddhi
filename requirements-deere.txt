@@ -1,0 +1,7 @@
+# Extra requirements for integrations/johndeere_caneos (not part of the base requirements.txt)
+Pillow>=10.0.0          # map layer PNG rendering
+httpx>=0.27.0           # fastapi TestClient (tests only)
+pytest>=8.0.0           # tests only
+# ChidFlow is NOT on PyPI. This integration needs a ChidFlow build that contains chidflow.integrations.python_guard,
+# chidflow.auth and the scoped CredentialVault API (register_secret(..., allowed_tools=...)). Those are not yet in
+# rushikeshikshu-pixel/chidflow- main or PR #6; install your local build:  pip install -e <path to chidflow checkout>
