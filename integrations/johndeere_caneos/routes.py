@@ -44,11 +44,30 @@ _deere_sync_guard = EXECUTION_GUARD.fastapi_dependency(
 _client: Optional[DeereOperationsClient] = None
 
 
+_tokens_loaded_for: Optional[str] = None
+
+
 def _deere_client() -> DeereOperationsClient:
-    """Lazily built so importing this module has no filesystem side effects."""
-    global _client
+    """Lazily built so importing this module has no filesystem side effects.
+
+    On first use per environment, restores persisted encrypted tokens (token_store) into the in-memory
+    ChidFlow CredentialVault so a sign-in survives restarts.
+    """
+    global _client, _tokens_loaded_for
     if _client is None:
         _client = DeereOperationsClient()
+    _client.config = get_deere_config()
+    env = _client.config.environment
+    if _tokens_loaded_for != env:
+        _tokens_loaded_for = env
+        try:
+            from integrations.johndeere_caneos import token_store
+
+            meta = token_store.load_tokens_into_vault()
+            if meta.get("expires_at"):
+                _client.token_expires_at = float(meta["expires_at"])
+        except Exception:  # no stored tokens yet (or undecryptable): sign in via /auth/url
+            pass
     return _client
 
 
@@ -104,17 +123,43 @@ def deere_auth_url(_tenant: str = Depends(require_mill_tenant)):
 
 @router.get("/callback")
 def deere_oauth_callback(
-    code: str = Query(...),
+    code: Optional[str] = Query(None),
     state: Optional[str] = Query(None),
     org_key: str = Query("default"),
+    error: Optional[str] = Query(None),
 ):
-    """Handles John Deere OAuth 2.0 callback and stores org tokens in ChidFlow CredentialVault."""
+    """Handles John Deere OAuth 2.0 callback: validates + consumes the single-use state, exchanges the code,
+    stores tokens in the ChidFlow CredentialVault and persists them encrypted via token_store."""
     deere = _deere_client()
     deere.config = get_deere_config()
     try:
-        return deere.exchange_code_for_tokens(code, state=state, org_key=org_key)
+        verifier = deere.consume_oauth_state(state)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if error:
+        raise HTTPException(status_code=400, detail=f"Deere authorization failed: {error[:60]}")
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code.")
+    try:
+        result = deere.exchange_code_for_tokens(code, code_verifier=verifier, org_key=org_key)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Deere OAuth exchange failed: {exc}")
+    persisted = False
+    backend_name = "unknown"
+    try:
+        from integrations.johndeere_caneos import token_store
+        from integrations.johndeere_caneos.config import resolve_vault_secret, vault_token_key
+
+        env = deere.config.environment
+        backend_name = token_store.backend()
+        access = resolve_vault_secret(vault_token_key("ACCESS", org_key, env), tool_name="deere_api_sync")
+        refresh = resolve_vault_secret(vault_token_key("REFRESH", org_key, env), tool_name="deere_oauth_exchange")
+        if access:
+            token_store.save_tokens(org_key, access, refresh, expires_in=result.get("expires_in"))
+            persisted = True
+    except Exception:
+        persisted = False
+    return {**result, "persisted_encrypted": persisted, "token_store_backend": backend_name}
 
 
 @router.post("/sync_demo")

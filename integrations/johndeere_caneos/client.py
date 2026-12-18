@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +23,7 @@ from urllib.parse import urlencode, urlparse
 import requests
 
 from integrations.johndeere_caneos.config import (
-    TICKET_4703312_DIR,
+    resolve_audit_log_dir,
     DeereConfig,
     expected_api_host,
     generate_pkce_pair,
@@ -62,12 +64,14 @@ class DeereOperationsClient:
     ) -> None:
         self.config = config or get_deere_config()
         self.read_only = self.config.read_only if read_only is None else bool(read_only)
-        self.audit_dir = Path(audit_dir) if audit_dir else TICKET_4703312_DIR
+        self.audit_dir = Path(audit_dir) if audit_dir else resolve_audit_log_dir()
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         self.audit_log_path = self.audit_dir / "api_audit_log.jsonl"
         self.http = session or requests.Session()
         self._etag_cache: Dict[str, Dict[str, Any]] = {}
-        self._pkce_pending: Dict[str, str] = {}
+        # state -> {"verifier", "created_at", "environment"}; single-use, STATE_TTL_SECONDS lifetime.
+        self._pkce_pending: Dict[str, Dict[str, Any]] = {}
+        self._state_lock = threading.Lock()
         # Epoch seconds when the access token expires (None = unknown). Callers set it after loading tokens.
         self.token_expires_at: Optional[float] = None
         self.last_status_code: Optional[int] = None
@@ -91,11 +95,42 @@ class DeereOperationsClient:
         result = EXECUTION_GUARD.call(tool_name, _timed, arguments, caller_node=self.CALLER_NODE)
         return result.value["response"], result.receipt, timing.get("ms", 0.0)
 
+    STATE_TTL_SECONDS = 600
+
+    def _purge_expired_states(self) -> None:
+        now = time.time()
+        for k in [k for k, v in self._pkce_pending.items() if now - float(v.get("created_at", 0)) > self.STATE_TTL_SECONDS]:
+            self._pkce_pending.pop(k, None)
+
+    def consume_oauth_state(self, state: Optional[str]) -> str:
+        """Validates and consumes a pending OAuth state (single use). Returns the PKCE verifier.
+
+        Raises ValueError for a missing, unknown, already-used, expired (> 10 min) state or one issued for the
+        other Deere environment.
+        """
+        if not state:
+            raise ValueError("Missing OAuth state.")
+        with self._state_lock:
+            pending = self._pkce_pending.pop(state, None)
+        if not isinstance(pending, dict):
+            raise ValueError("Unknown or already used OAuth state.")
+        if time.time() - float(pending.get("created_at", 0)) > self.STATE_TTL_SECONDS:
+            raise ValueError("OAuth state expired; start the sign-in again.")
+        if pending.get("environment") != self.config.environment:
+            raise ValueError("OAuth state was issued for a different Deere environment.")
+        return pending["verifier"]
+
     def create_authorization_request(self, state: Optional[str] = None) -> Dict[str, str]:
         """Builds an OAuth 2.0 Authorization Code + PKCE URL for Operations Center."""
         verifier, challenge = generate_pkce_pair()
-        oauth_state = state or f"caneos_{int(time.time())}"
-        self._pkce_pending[oauth_state] = verifier
+        oauth_state = state or secrets.token_urlsafe(32)
+        with self._state_lock:
+            self._purge_expired_states()
+            self._pkce_pending[oauth_state] = {
+                "verifier": verifier,
+                "created_at": time.time(),
+                "environment": self.config.environment,
+            }
         params = {
             "response_type": "code",
             "client_id": self.config.client_id,
@@ -120,7 +155,13 @@ class DeereOperationsClient:
         org_key: str = "default",
     ) -> Dict[str, Any]:
         """Exchanges an OAuth 2.0 authorization code for access + refresh tokens."""
-        verifier = code_verifier or (self._pkce_pending.pop(state, "") if state else "")
+        if code_verifier:
+            verifier = code_verifier
+        elif state:
+            pending = self._pkce_pending.pop(state, None)
+            verifier = pending["verifier"] if isinstance(pending, dict) else (pending or "")
+        else:
+            verifier = ""
         if not self.config.client_id or not self.config.configured:
             raise RuntimeError("DEERE_CLIENT_ID and DEERE_CLIENT_SECRET must be set before token exchange.")
 

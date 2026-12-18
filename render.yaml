@@ -17,6 +17,8 @@ services:
         - requirements.txt
         - supabase_client.py
         - render.yaml
+        - integrations/**
+        - ml/chidflow_bridge.py
       ignoredPaths:
         - site-editor/**
         - web/**
@@ -36,4 +38,24 @@ services:
       - key: SUPABASE_URL
         sync: false
       - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: DEERE_ENVIRONMENT
+        value: production
+      - key: DEERE_ALLOW_PRODUCTION_WRITES
+        value: "0"
+      - key: DEERE_REDIRECT_URI
+        value: https://ikshuvruddhi.onrender.com/api/deere/callback
+      - key: DEERE_AUDIT_LOG_DIR
+        value: /tmp/caneos_deere
+      - key: DEERE_TOKEN_STORE_DIR
+        value: /tmp/caneos_deere
+      - key: DEERE_CLIENT_ID
+        sync: false
+      - key: DEERE_CLIENT_SECRET
+        sync: false
+      - key: DEERE_TOKEN_ENC_KEY
+        sync: false
+      - key: CHIDFLOW_AUTH_SECRET
+        sync: false
+      - key: CHIDFLOW_VAEP_SIGNING_SECRET
         sync: false

@@ -32,6 +32,31 @@ _API_HOSTS = {"sandbox": "sandboxapi.deere.com", "production": "partnerapi.deere
 _TRUE = ("1", "true", "yes")
 
 
+CLOUD_FALLBACK_DIR = Path("/tmp/caneos_deere")
+
+
+def _dir_writable(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / ".caneos_write_probe"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def resolve_audit_log_dir() -> Path:
+    """Audit log directory: DEERE_AUDIT_LOG_DIR if set and writable, else outputs/deere_sandbox_ticket_4703312,
+    else /tmp/caneos_deere (read-only or missing app dirs on cloud hosts such as Render)."""
+    override = (os.getenv("DEERE_AUDIT_LOG_DIR") or "").strip()
+    candidates = ([Path(override)] if override else []) + [TICKET_4703312_DIR, CLOUD_FALLBACK_DIR]
+    for cand in candidates:
+        if _dir_writable(cand):
+            return cand
+    return CLOUD_FALLBACK_DIR
+
+
 def resolve_environment() -> str:
     """sandbox (default) unless DEERE_ENVIRONMENT (or alias DEERE_ENV) explicitly selects production."""
     raw = (os.getenv("DEERE_ENVIRONMENT") or os.getenv("DEERE_ENV") or "sandbox").strip().lower() or "sandbox"
