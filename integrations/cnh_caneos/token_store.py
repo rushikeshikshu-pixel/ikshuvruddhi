@@ -4,6 +4,8 @@ integrations/cnh_caneos/token_store.py
 ======================================
 Encrypted persistence for CNH FieldOps OAuth tokens, mirroring johndeere_caneos/token_store.py.
 Windows: current-user DPAPI with app entropy. Other OS (tests only): Fernet with a local key file (0600).
+Staging tokens stay in the existing file (tokens.enc); production tokens live in a separate
+tokens.production.dpapi file, and a file recorded for another environment is never loaded.
 Never prints tokens.
 """
 from __future__ import annotations
@@ -15,11 +17,25 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from integrations.cnh_caneos.config import store_tokens
+from integrations.cnh_caneos.config import DEFAULT_ENVIRONMENT, normalize_environment, resolve_environment, store_tokens
 
 TOKEN_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "caneos_cnh"
-TOKEN_FILE = TOKEN_DIR / "tokens.enc"
+TOKEN_FILE = TOKEN_DIR / "tokens.enc"  # staging (unchanged historical path)
+# Production tokens live in their own file so staging and production tokens can never be mixed.
+PRODUCTION_TOKEN_FILE = TOKEN_DIR / "tokens.production.dpapi"
 _ENTROPY = b"caneos-cnh-staging-v1"
+
+
+def _env(environment: str = "") -> str:
+    # No explicit environment: follow CNH_ENVIRONMENT / CNH_ENV (staging when unset).
+    return normalize_environment(environment) if environment else resolve_environment()
+
+
+def token_file(environment: str = "") -> Path:
+    env = _env(environment)
+    if env == "production":
+        return TOKEN_FILE.parent / PRODUCTION_TOKEN_FILE.name
+    return TOKEN_FILE
 
 
 def _dpapi(data: bytes, protect: bool) -> bytes:
@@ -70,33 +86,45 @@ def _crypt(data: bytes, protect: bool) -> bytes:
     return f.encrypt(data) if protect else f.decrypt(data)
 
 
-def save_tokens(org_key: str, access_token: str, refresh_token: str = "", expires_at: Optional[float] = None) -> None:
-    TOKEN_DIR.mkdir(parents=True, exist_ok=True)
+def save_tokens(org_key: str, access_token: str, refresh_token: str = "", expires_at: Optional[float] = None,
+                environment: str = "") -> None:
+    env = _env(environment)
+    path = token_file(env)
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps({
         "org_key": org_key, "access_token": access_token, "refresh_token": refresh_token,
-        "expires_at": expires_at, "saved_at": time.time(), "environment": "staging",
+        "expires_at": expires_at, "saved_at": time.time(), "environment": env,
     }).encode("utf-8")
-    TOKEN_FILE.write_bytes(_crypt(payload, True))
+    path.write_bytes(_crypt(payload, True))
 
 
-def read_tokens() -> Optional[Dict[str, Any]]:
-    if not TOKEN_FILE.exists():
+def read_tokens(environment: str = "") -> Optional[Dict[str, Any]]:
+    """Decrypts the token file for the environment. Returns None if missing or recorded for another environment."""
+    env = _env(environment)
+    path = token_file(env)
+    if not path.exists():
         return None
-    return json.loads(_crypt(TOKEN_FILE.read_bytes(), False).decode("utf-8"))
+    tok = json.loads(_crypt(path.read_bytes(), False).decode("utf-8"))
+    if (tok.get("environment") or "staging") != env:
+        return None
+    return tok
 
 
-def load_tokens_into_memory() -> Dict[str, Any]:
-    """Decrypt tokens and register them. Returns non-secret metadata only."""
-    tok = read_tokens()
-    if not tok:
-        raise RuntimeError("No encrypted CNH token file found; complete the OAuth consent first.")
-    if tok.get("environment") != "staging":
-        raise RuntimeError("Stored CNH tokens are not staging tokens; refusing.")
-    store_tokens(tok["org_key"], tok["access_token"], tok.get("refresh_token", ""))
+def load_tokens_into_memory(environment: str = "") -> Dict[str, Any]:
+    """Decrypt tokens for the environment and register them. Returns non-secret metadata only."""
+    env = _env(environment)
+    path = token_file(env)
+    if not path.exists():
+        raise RuntimeError(f"No encrypted CNH {env} token file found; complete the OAuth consent first.")
+    tok = json.loads(_crypt(path.read_bytes(), False).decode("utf-8"))
+    stored_env = tok.get("environment") or "staging"
+    if stored_env != env:
+        raise RuntimeError(f"Stored CNH tokens are for {stored_env!r} but the selected environment is {env!r}; refusing.")
+    store_tokens(tok["org_key"], tok["access_token"], tok.get("refresh_token", ""), environment=env)
     return {
         "org_key": tok["org_key"],
         "has_refresh_token": bool(tok.get("refresh_token")),
         "expires_at": tok.get("expires_at"),
         "saved_at_epoch": tok.get("saved_at"),
-        "environment": tok.get("environment"),
+        "environment": stored_env,
     }

@@ -148,3 +148,164 @@ def test_writes_use_multipart(tmp_path):
     assert s.request.call_args.kwargs["data"] == {"fileType": "ISOXML"}
     c.upload_prescription("C", b"zip", "rx.zip", {"fieldId": "F"})
     assert s.request.call_args.args[1].endswith("/companies/C/prescriptionFile")
+
+
+# ---------------------------------------------------------------- production switch prep
+from pathlib import Path
+
+from integrations.cnh_caneos import config as cnh_config
+from integrations.cnh_caneos.config import assert_environment_url, get_cnh_config
+
+
+@pytest.fixture(autouse=True)
+def _clean_cnh_env(monkeypatch):
+    for name in ("CNH_ENVIRONMENT", "CNH_ENV", "CNH_ALLOW_PRODUCTION_WRITES", "CNH_CONNECTION"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def _prod_config(**kw):
+    return CNHConfig(client_id="cid", environment="production", **kw)
+
+
+def test_default_environment_is_staging():
+    assert get_cnh_config().environment == "staging"
+    assert CNHConfig().environment == "staging"
+    cfg = get_cnh_config()
+    assert cfg.api_base_url == "https://stg.api-data.cnh.com/v1"
+    assert cfg.allow_production_writes is False
+
+
+def test_cnh_env_alias_selects_production(monkeypatch):
+    monkeypatch.setenv("CNH_ENV", "production")
+    assert get_cnh_config().environment == "production"
+    assert get_cnh_config(environment="staging").environment == "staging"  # explicit --env wins
+
+
+def test_production_environment_selects_official_values(monkeypatch):
+    monkeypatch.setenv("CNH_ENVIRONMENT", "production")
+    cfg = get_cnh_config()
+    assert cfg.environment == "production"
+    assert cfg.api_base_url == "https://api-data.cnh.com/v1"
+    assert cfg.authorize_url == "https://identity.cnhind.com/authorize"
+    assert cfg.token_url == "https://identity.cnhind.com/oauth/token"
+    assert cfg.revoke_url == "https://identity.cnhind.com/oauth/revoke"
+    assert cfg.audience == "https://api-data.cnh.com/"
+    assert cfg.connection == "PROD-ADFS-CONN"
+    assert cnh_config.ENVIRONMENTS["production"]["connections"] == {"AG": "PROD-ADFS-CONN", "CE": "CNHI-OPENID-CON-PROD"}
+    assert Path(cfg.audit_dir) == Path("outputs") / "cnh_production_app_4935"
+    url, _ = CNHFieldOpsClient.__new__(CNHFieldOpsClient).authorization_url.__func__(
+        type("C", (), {"config": cfg})())
+    assert url.startswith("https://identity.cnhind.com/authorize?") and "connection=PROD-ADFS-CONN" in url
+
+
+def test_unknown_environment_rejected(monkeypatch):
+    with pytest.raises(ValueError):
+        CNHConfig(environment="prod")
+    monkeypatch.setenv("CNH_ENVIRONMENT", "sandbox")
+    with pytest.raises(ValueError):
+        get_cnh_config()
+    with pytest.raises(ValueError):
+        get_cnh_config(environment="live")
+
+
+def test_host_guard_is_per_environment():
+    assert_environment_url("https://stg.api-data.cnh.com/v1/companies", "staging")
+    assert_environment_url("https://api-data.cnh.com/v1/companies", "production")
+    assert_environment_url("https://identity.cnhind.com/oauth/token", "production")
+    for bad in ("https://api-data.cnh.com/v1/companies", "https://identity.cnhind.com/oauth/token"):
+        with pytest.raises(NotStagingError):
+            assert_environment_url(bad, "staging")
+    for bad in ("https://stg.api-data.cnh.com/v1/companies", "https://stg.identity.cnhind.com/oauth/token"):
+        with pytest.raises(NotStagingError):
+            assert_environment_url(bad, "production")
+    with pytest.raises(NotStagingError):
+        CNHConfig(environment="production", api_base_url="https://stg.api-data.cnh.com/v1")
+
+
+def test_host_guard_blocks_cross_environment_requests(tmp_path):
+    s = MagicMock()
+    s.request.return_value = _resp(200, {})
+    prod = CNHFieldOpsClient(config=_prod_config(), audit_dir=tmp_path / "p", session=s)
+    with pytest.raises(NotStagingError):
+        prod.request("GET", "https://stg.api-data.cnh.com/v1/companies")
+    stg = _client(tmp_path / "s", s)
+    with pytest.raises(NotStagingError):
+        stg.request("GET", "https://api-data.cnh.com/v1/companies")
+    assert s.request.call_count == 0
+
+
+def test_production_token_store_is_separate_and_rejects_cross_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr(token_store, "TOKEN_DIR", tmp_path)
+    monkeypatch.setattr(token_store, "TOKEN_FILE", tmp_path / "tokens.enc")
+    token_store.save_tokens("default", "stg-access", "stg-refresh")
+    token_store.save_tokens("default", "prod-access", "prod-refresh", environment="production")
+    assert (tmp_path / "tokens.enc").exists()
+    assert (tmp_path / "tokens.production.dpapi").exists()
+    assert token_store.token_file("production").name == "tokens.production.dpapi"
+    assert token_store.read_tokens("staging")["access_token"] == "stg-access"
+    assert token_store.read_tokens("production")["access_token"] == "prod-access"
+    # Misplaced file: production content copied over the staging file must not load as staging.
+    (tmp_path / "tokens.enc").write_bytes((tmp_path / "tokens.production.dpapi").read_bytes())
+    assert token_store.read_tokens("staging") is None
+    with pytest.raises(RuntimeError):
+        token_store.load_tokens_into_memory("staging")
+    meta = token_store.load_tokens_into_memory("production")
+    assert meta["environment"] == "production" and "prod-access" not in json.dumps(meta)
+    assert cnh_config.get_token("default", environment="production") == "prod-access"
+    assert cnh_config.get_token("default", environment="staging") != "prod-access"
+
+
+def test_vault_keys_scoped_by_environment():
+    assert cnh_config.vault_token_key("access_token", "default", "staging") == "CNH_ACCESS_TOKEN_default"
+    assert cnh_config.vault_token_key("refresh_token", "default", "staging") == "CNH_REFRESH_TOKEN_default"
+    assert cnh_config.vault_token_key("access_token", "default", "production") == "CNH_PRODUCTION_ACCESS_TOKEN_default"
+    assert cnh_config.vault_app_secret_key("CNH_CLIENT_SECRET", "production") == "CNH_PRODUCTION_CLIENT_SECRET"
+    store_tokens("default", "s-acc", "s-ref")
+    store_tokens("default", "p-acc", "p-ref", environment="production")
+    assert cnh_config.get_token("default") == "s-acc"
+    assert cnh_config.get_token("default", environment="production") == "p-acc"
+
+
+def test_production_writes_blocked_unless_allowed(tmp_path, monkeypatch):
+    monkeypatch.setattr(token_store, "TOKEN_DIR", tmp_path / "store")
+    monkeypatch.setattr(token_store, "TOKEN_FILE", tmp_path / "store" / "tokens.enc")
+    s = MagicMock()
+    s.request.return_value = _resp(200, {"companies": []})
+    c = CNHFieldOpsClient(config=_prod_config(), audit_dir=tmp_path, session=s)
+    assert c.list_companies()[0] == 200
+    assert s.request.call_args.args[1] == "https://api-data.cnh.com/v1/companies"
+    for method in ("POST", "PUT", "PATCH", "DELETE"):
+        with pytest.raises(PermissionError):
+            c.request(method, "/companies/C/files")
+    with pytest.raises(PermissionError):
+        c.upload_setup_file("C", b"zip", "setup.zip")
+    assert s.request.call_count == 1
+    assert json.loads(c.audit_log_path.read_text().splitlines()[-1])["environment"] == "production"
+    allowed = CNHFieldOpsClient(config=_prod_config(allow_production_writes=True), audit_dir=tmp_path, session=s)
+    allowed.upload_setup_file("C", b"zip", "setup.zip")
+    assert s.request.call_count == 2 and s.request.call_args.args[0] == "POST"
+    assert s.request.call_args.kwargs["files"]["file"][1] == b"zip"
+
+
+def test_production_oauth_exchange_and_refresh_still_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(token_store, "TOKEN_DIR", tmp_path / "store")
+    monkeypatch.setattr(token_store, "TOKEN_FILE", tmp_path / "store" / "tokens.enc")
+    monkeypatch.setenv("CNH_CLIENT_SECRET", "client-secret-qqq")
+    s = MagicMock()
+    s.post.return_value = _resp(200, {"access_token": "p-access", "refresh_token": "p-refresh", "expires_in": 3600})
+    c = CNHFieldOpsClient(config=_prod_config(), audit_dir=tmp_path, session=s)
+    assert c.exchange_authorization_code("code")["status"] == "OK"
+    assert s.post.call_args.args[0] == "https://identity.cnhind.com/oauth/token"
+    assert s.post.call_args.kwargs["data"]["client_secret"] == "client-secret-qqq"
+    assert c.refresh_access_token()["status"] == "OK"
+    assert s.post.call_args.kwargs["data"]["refresh_token"] == "p-refresh"
+    assert (tmp_path / "store" / "tokens.production.dpapi").exists()
+    assert not (tmp_path / "store" / "tokens.enc").exists()
+    assert "p-refresh" not in c.audit_log_path.read_text()
+
+
+def test_allow_production_writes_env_var(monkeypatch):
+    monkeypatch.setenv("CNH_ENVIRONMENT", "production")
+    assert get_cnh_config().allow_production_writes is False
+    monkeypatch.setenv("CNH_ALLOW_PRODUCTION_WRITES", "yes")
+    assert get_cnh_config().allow_production_writes is True

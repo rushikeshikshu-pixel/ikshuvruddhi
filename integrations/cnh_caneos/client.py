@@ -2,11 +2,12 @@
 """
 integrations/cnh_caneos/client.py
 =================================
-ChidFlow-guarded CNH FieldOps STAGING client, mirroring johndeere_caneos/client.py.
+ChidFlow-guarded CNH FieldOps STAGING / PRODUCTION client, mirroring johndeere_caneos/client.py.
 
 Every outbound HTTP call goes through ChidFlowExecutionGuard (policy check, just-in-time
 $CREDENTIAL{...} injection, signed receipt) and is appended to an audit JSONL that never
-contains tokens, the client secret or the subscription key. Staging hosts only.
+contains tokens, the client secret or the subscription key. Each call must target the host of the
+selected environment (staging by default); production writes need an explicit opt-in.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from urllib.parse import urlencode
 import requests
 
 from integrations.cnh_caneos import config as cnh_config
-from integrations.cnh_caneos.config import CNHConfig, assert_staging_url, get_cnh_config
+from integrations.cnh_caneos.config import CNHConfig, assert_environment_url, get_cnh_config
 
 try:  # ChidFlow bridge used by the Deere integration
     from ml.chidflow_bridge import CREDENTIAL_VAULT, EXECUTION_GUARD, POLICY_ENGINE  # type: ignore
@@ -63,9 +64,9 @@ def _vault_put(name: str, value: str) -> bool:
     """Registers a secret in the ChidFlow CredentialVault, scoped to the CNH tools (Deere pattern)."""
     if not _BRIDGE or not value:
         return False
-    if name in ("CNH_CLIENT_SECRET",) or name.startswith(cnh_config.REFRESH_PREFIX):
+    if name.endswith("CLIENT_SECRET") or cnh_config.is_refresh_vault_key(name):
         tools = ["cnh_oauth_exchange"]
-    elif name == "CNH_SUBSCRIPTION_KEY":
+    elif name.endswith("SUBSCRIPTION_KEY"):
         tools = ["cnh_api_sync", "cnh_fleet_read"]
     else:
         tools = ["cnh_api_sync", "cnh_fleet_read"]
@@ -89,9 +90,45 @@ class CNHFieldOpsClient:
         self.calls: List[Dict[str, Any]] = []  # [{method, endpoint, status}] for reports
         _register_tools()
 
+    # ------------------------------------------------------- environment keys
+    @property
+    def environment(self) -> str:
+        return self.config.environment
+
+    @property
+    def _access_key(self) -> str:
+        return cnh_config.vault_token_key("access_token", self.TOKEN_ORG_KEY, self.environment)
+
+    @property
+    def _refresh_key(self) -> str:
+        return cnh_config.vault_token_key("refresh_token", self.TOKEN_ORG_KEY, self.environment)
+
+    @property
+    def _client_secret_key(self) -> str:
+        return cnh_config.vault_app_secret_key("CNH_CLIENT_SECRET", self.environment)
+
+    @property
+    def _subscription_key(self) -> str:
+        return cnh_config.vault_app_secret_key("CNH_SUBSCRIPTION_KEY", self.environment)
+
+    def _access_token(self) -> Optional[str]:
+        return cnh_config.get_token(self.TOKEN_ORG_KEY, "access_token", environment=self.environment)
+
+    def _refresh_token(self) -> Optional[str]:
+        return cnh_config.get_token(self.TOKEN_ORG_KEY, "refresh_token", environment=self.environment)
+
+    def _check_environment_guard(self, method: str, url: str) -> None:
+        """Keeps API calls on the host of the selected environment; production writes need an explicit opt-in."""
+        assert_environment_url(url, self.environment)
+        if (self.environment == "production" and method.upper() not in ("GET", "HEAD")
+                and not self.config.allow_production_writes):
+            raise PermissionError(
+                f"CNH PRODUCTION write blocked ({method.upper()} {url}); set CNH_ALLOW_PRODUCTION_WRITES=1 "
+                "or pass --allow-production-writes to allow it.")
+
     # ------------------------------------------------------------------ guard
     def _guarded_http(self, tool_name: str, call, arguments: Dict[str, Any]):
-        assert_staging_url(arguments.get("url", self.config.api_base_url))
+        assert_environment_url(arguments.get("url", self.config.api_base_url), self.environment)
         timing: Dict[str, float] = {}
 
         def _timed(**kwargs: Any) -> Dict[str, Any]:
@@ -107,7 +144,7 @@ class CNHFieldOpsClient:
             receipt = result.receipt
             return result.value["response"], receipt, timing.get("ms", 0.0), True
         # Bridge unavailable: resolve placeholders locally so behaviour is testable, mark unguarded.
-        resolved = _resolve_locally(arguments)
+        resolved = _resolve_locally(arguments, self.environment)
         out = _timed(**resolved)
         return out["response"], None, timing.get("ms", 0.0), False
 
@@ -121,7 +158,7 @@ class CNHFieldOpsClient:
         self.last_receipt_id = rid
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "environment": "staging",
+            "environment": self.config.environment,
             "method": method.upper(),
             "endpoint": endpoint,
             "status_code": status_code,
@@ -139,7 +176,7 @@ class CNHFieldOpsClient:
 
     # ------------------------------------------------------------------ oauth
     def authorization_url(self, state: Optional[str] = None) -> Tuple[str, str]:
-        """Builds the staging consent URL a FieldOps (grower) user must open in a browser."""
+        """Builds the consent URL (for the selected environment) a FieldOps (grower) user must open in a browser."""
         state = state or secrets.token_urlsafe(16)
         q = {
             "response_type": "code",
@@ -153,8 +190,8 @@ class CNHFieldOpsClient:
         return f"{self.config.authorize_url}?{urlencode(q)}", state
 
     def _token_request(self, data: Dict[str, str], label: str) -> Dict[str, Any]:
-        _vault_put("CNH_CLIENT_SECRET", os.environ.get("CNH_CLIENT_SECRET", ""))
-        data = dict(data, client_id=self.config.client_id, client_secret="$CREDENTIAL{CNH_CLIENT_SECRET}")
+        _vault_put(self._client_secret_key, os.environ.get("CNH_CLIENT_SECRET", ""))
+        data = dict(data, client_id=self.config.client_id, client_secret=f"$CREDENTIAL{{{self._client_secret_key}}}")
         resp, receipt, ms, guarded = self._guarded_http(
             TOOL_OAUTH,
             lambda *, url, data, headers: self.http.post(url, data=data, headers=headers, timeout=30),
@@ -170,32 +207,32 @@ class CNHFieldOpsClient:
         if not access:
             raise RuntimeError("CNH token response contained no access_token.")
         refresh = tok.get("refresh_token", "")
-        cnh_config.store_tokens(self.TOKEN_ORG_KEY, access, refresh)
-        _vault_put(cnh_config.VAULT_PREFIX + self.TOKEN_ORG_KEY, access)
+        cnh_config.store_tokens(self.TOKEN_ORG_KEY, access, refresh, environment=self.environment)
+        _vault_put(self._access_key, access)
         if refresh:
-            _vault_put(cnh_config.REFRESH_PREFIX + self.TOKEN_ORG_KEY, refresh)
+            _vault_put(self._refresh_key, refresh)
         if tok.get("expires_in"):
             self.token_expires_at = time.time() + float(tok["expires_in"])
         try:
             from integrations.cnh_caneos import token_store
 
-            token_store.save_tokens(self.TOKEN_ORG_KEY, access, refresh or (cnh_config.get_token(self.TOKEN_ORG_KEY, "refresh_token") or ""),
-                                    expires_at=self.token_expires_at)
+            token_store.save_tokens(self.TOKEN_ORG_KEY, access, refresh or (self._refresh_token() or ""),
+                                    expires_at=self.token_expires_at, environment=self.environment)
         except Exception:
             pass
         return {"status": "OK", "http_status": resp.status_code, "expires_in": tok.get("expires_in"),
-                "has_refresh_token": bool(refresh or cnh_config.get_token(self.TOKEN_ORG_KEY, "refresh_token"))}
+                "has_refresh_token": bool(refresh or self._refresh_token())}
 
     def exchange_authorization_code(self, code: str) -> Dict[str, Any]:
         return self._token_request(
             {"grant_type": "authorization_code", "code": code, "redirect_uri": self.config.redirect_uri}, "authorization_code")
 
     def refresh_access_token(self) -> Dict[str, Any]:
-        refresh = cnh_config.get_token(self.TOKEN_ORG_KEY, "refresh_token")
+        refresh = self._refresh_token()
         if refresh:
-            _vault_put(cnh_config.REFRESH_PREFIX + self.TOKEN_ORG_KEY, refresh)
+            _vault_put(self._refresh_key, refresh)
         return self._token_request(
-            {"grant_type": "refresh_token", "refresh_token": f"$CREDENTIAL{{{cnh_config.REFRESH_PREFIX}{self.TOKEN_ORG_KEY}}}",
+            {"grant_type": "refresh_token", "refresh_token": f"$CREDENTIAL{{{self._refresh_key}}}",
              "redirect_uri": self.config.redirect_uri}, "refresh_token")
 
     # ------------------------------------------------------------------ api
@@ -203,14 +240,14 @@ class CNHFieldOpsClient:
                 files: Any = None, data: Any = None, _retried: bool = False, accept: str = "application/json",
                 tool: str = TOOL_API) -> Any:
         url = path if path.startswith("http") else f"{self.config.api_base_url}{path}"
-        assert_staging_url(url)
-        access = cnh_config.get_token(self.TOKEN_ORG_KEY)
+        self._check_environment_guard(method, url)
+        access = self._access_token()
         if access:
-            _vault_put(cnh_config.VAULT_PREFIX + self.TOKEN_ORG_KEY, access)
-        _vault_put("CNH_SUBSCRIPTION_KEY", os.environ.get("CNH_SUBSCRIPTION_KEY", ""))
+            _vault_put(self._access_key, access)
+        _vault_put(self._subscription_key, os.environ.get("CNH_SUBSCRIPTION_KEY", ""))
         headers = {
-            "Authorization": f"Bearer $CREDENTIAL{{{cnh_config.VAULT_PREFIX}{self.TOKEN_ORG_KEY}}}",
-            "Ocp-Apim-Subscription-Key": "$CREDENTIAL{CNH_SUBSCRIPTION_KEY}",
+            "Authorization": f"Bearer $CREDENTIAL{{{self._access_key}}}",
+            "Ocp-Apim-Subscription-Key": f"$CREDENTIAL{{{self._subscription_key}}}",
             "Accept": accept,
         }
         if tool == TOOL_FLEET and method.upper() != "GET":
@@ -232,7 +269,7 @@ class CNHFieldOpsClient:
                 err = ""
         self._record_audit(method=method, endpoint=path, status_code=resp.status_code, latency_ms=ms,
                            receipt=receipt, guarded=guarded, error=err)
-        if resp.status_code == 401 and not _retried and cnh_config.get_token(self.TOKEN_ORG_KEY, "refresh_token"):
+        if resp.status_code == 401 and not _retried and self._refresh_token():
             self.refresh_access_token()
             return self.request(method, path, params=params, json_body=json_body, files=files, data=data,
                                 _retried=True, accept=accept, tool=tool)
@@ -348,7 +385,7 @@ class CNHFieldOpsClient:
         return self._paged_json(f"/companies/{company_id}/fields/{field_id}/operationsByVehicle",
                                 {"startDate": start_utc, "endDate": end_utc, "pageSize": page_size})
 
-    # Writes (staging). Boundaries can only be written by uploading a setup ZIP (ISOXML/CN1), processed manually in FieldOps.
+    # Writes (staging; production only with allow_production_writes). Boundaries can only be written by uploading a setup ZIP (ISOXML/CN1), processed manually in FieldOps.
     def upload_setup_file(self, company_id: str, zip_bytes: bytes, filename: str, file_type: str = "ISOXML"):
         if file_type not in {"ISOXML", "CN1"}:
             raise ValueError("Setup upload supports ISOXML or CN1.")
@@ -372,14 +409,16 @@ def _policy_view(v: Any) -> Any:
     return v
 
 
-def _resolve_locally(arguments: Dict[str, Any]) -> Dict[str, Any]:
+def _resolve_locally(arguments: Dict[str, Any], environment: str = "staging") -> Dict[str, Any]:
     import re
 
     table = {
-        "CNH_CLIENT_SECRET": os.environ.get("CNH_CLIENT_SECRET", ""),
-        "CNH_SUBSCRIPTION_KEY": os.environ.get("CNH_SUBSCRIPTION_KEY", ""),
-        cnh_config.VAULT_PREFIX + "default": cnh_config.get_token("default") or "",
-        cnh_config.REFRESH_PREFIX + "default": cnh_config.get_token("default", "refresh_token") or "",
+        cnh_config.vault_app_secret_key("CNH_CLIENT_SECRET", environment): os.environ.get("CNH_CLIENT_SECRET", ""),
+        cnh_config.vault_app_secret_key("CNH_SUBSCRIPTION_KEY", environment): os.environ.get("CNH_SUBSCRIPTION_KEY", ""),
+        cnh_config.vault_token_key("access_token", "default", environment):
+            cnh_config.get_token("default", "access_token", environment=environment) or "",
+        cnh_config.vault_token_key("refresh_token", "default", environment):
+            cnh_config.get_token("default", "refresh_token", environment=environment) or "",
     }
 
     def sub(v: Any) -> Any:

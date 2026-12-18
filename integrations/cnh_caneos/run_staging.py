@@ -1,17 +1,21 @@
 # -*- coding: utf-8 -*-
 """
-Staging smoke test for CNH FieldOps (CaneOS, App ID 4935). Staging only. Never prints secrets.
+Smoke test for CNH FieldOps (CaneOS, App ID 4935). Staging by default; --env production selects production.
+Never prints secrets.
 
   python -m integrations.cnh_caneos.run_staging check     # env var presence (names only) + stored token metadata
   python -m integrations.cnh_caneos.run_staging auth-url  # prints the consent URL (contains client_id, no secret)
   python -m integrations.cnh_caneos.run_staging exchange --redirect-url "<callback url with ?code=...>"
   python -m integrations.cnh_caneos.run_staging read      # refresh + companies/overview/fields/boundaries
   python -m integrations.cnh_caneos.run_staging write --company <id> [--apply]   # dry run unless --apply
+  python -m integrations.cnh_caneos.run_staging --env production <cmd> ...   # production (explicit only)
   python -m integrations.cnh_caneos.run_staging fleet --start 2026-12-08T00:00:00Z --end 2026-12-15T00:00:00Z [--company <id>]
         # read-only: fleet snapshot, per-VIN locations + cumulative hours/distance, operationsByVehicle;
         # writes machine tables to outputs/cnh_staging_app_4935/
 
 Results (no secrets) go to outputs/cnh_staging_app_4935/staging_results.json
+(production: outputs/cnh_production_app_4935/production_results.json).
+Production 'write --apply' needs BOTH --company <id> and --allow-production-writes.
 """
 from __future__ import annotations
 
@@ -27,12 +31,27 @@ sys.path.insert(0, str(ROOT))
 
 from integrations.cnh_caneos import token_store  # noqa: E402
 from integrations.cnh_caneos.client import CNHFieldOpsClient  # noqa: E402
-from integrations.cnh_caneos.config import env_presence, get_cnh_config  # noqa: E402
+from integrations.cnh_caneos.config import env_presence, get_cnh_config, resolve_environment  # noqa: E402
 from integrations.cnh_caneos.setup_export import build_isoxml_setup_zip, build_prescription_zip  # noqa: E402
 
 OUT = ROOT / "outputs" / "cnh_staging_app_4935"
 RESULTS = OUT / "staging_results.json"
 EXPECTED_PLOTS = {29076, 23358, 17827}
+ENV = "staging"
+ALLOW_PRODUCTION_WRITES = False
+
+
+def _config():
+    return get_cnh_config(environment=ENV, allow_production_writes=True if ALLOW_PRODUCTION_WRITES else None)
+
+
+def _select_environment(env: str, allow_writes: bool) -> None:
+    """Applies --env / --allow-production-writes and points outputs at that environment's audit_dir."""
+    global ENV, ALLOW_PRODUCTION_WRITES, OUT, RESULTS
+    ENV = resolve_environment(env) if env else resolve_environment()
+    ALLOW_PRODUCTION_WRITES = bool(allow_writes)
+    OUT = ROOT / _config().audit_dir
+    RESULTS = OUT / ("staging_results.json" if ENV == "staging" else f"{ENV}_results.json")
 
 
 def _save(section: str, data: Any) -> None:
@@ -93,13 +112,14 @@ def cmd_check() -> None:
     pres = env_presence()
     print("env present:", json.dumps(pres))
     try:
-        print("stored tokens:", json.dumps(token_store.load_tokens_into_memory()))
+        print("environment:", ENV)
+        print("stored tokens:", json.dumps(token_store.load_tokens_into_memory(ENV)))
     except Exception as e:
         print("stored tokens: none (", type(e).__name__, ")")
 
 
 def cmd_auth_url() -> None:
-    c = CNHFieldOpsClient(config=get_cnh_config())
+    c = CNHFieldOpsClient(config=_config())
     url, state = c.authorization_url()
     print(url)
     print("state:", state)
@@ -107,10 +127,11 @@ def cmd_auth_url() -> None:
 
 def cmd_exchange(redirect_url: str) -> None:
     code = parse_qs(urlparse(redirect_url).query).get("code", [""])[0] or redirect_url.strip()
-    c = CNHFieldOpsClient(config=get_cnh_config())
+    c = CNHFieldOpsClient(config=_config())
     out = c.exchange_authorization_code(code)
     print(json.dumps(out))
-    _save("token_exchange", {"endpoint": "POST https://stg.identity.cnhind.com/oauth/token (authorization_code)", "status": out["http_status"]})
+    host = _config().token_url
+    _save("token_exchange", {"endpoint": f"POST {host} (authorization_code)", "status": out["http_status"], "environment": ENV})
 
 
 def cmd_read() -> None:
@@ -118,8 +139,8 @@ def cmd_read() -> None:
     missing = [n for n in ("CNH_CLIENT_ID", "CNH_CLIENT_SECRET", "CNH_SUBSCRIPTION_KEY") if not pres.get(n)]
     if missing:
         sys.exit("Missing env vars: " + ", ".join(missing))
-    meta = token_store.load_tokens_into_memory()
-    c = CNHFieldOpsClient(config=get_cnh_config())
+    meta = token_store.load_tokens_into_memory(ENV)
+    c = CNHFieldOpsClient(config=_config())
     log: List[Dict[str, Any]] = []
     if meta.get("has_refresh_token"):
         try:
@@ -169,10 +190,15 @@ def cmd_write(company: str, apply: bool) -> None:
             (OUT / f"gangamai_{key}_rx.zip").write_bytes(rx[key])
     print("built:", "gangamai_setup_isoxml.zip", *rx.keys())
     if not apply:
-        print("dry run; pass --apply to upload to STAGING")
+        print(f"dry run; pass --apply to upload to {ENV.upper()}")
         return
-    token_store.load_tokens_into_memory()
-    c = CNHFieldOpsClient(config=get_cnh_config())
+    if ENV == "production":
+        if not company:
+            sys.exit("Production write --apply requires an explicit --company <id>; refusing.")
+        if not ALLOW_PRODUCTION_WRITES:
+            sys.exit("Production write --apply requires --allow-production-writes; refusing.")
+    token_store.load_tokens_into_memory(ENV)
+    c = CNHFieldOpsClient(config=_config())
     log = []
     resp = c.upload_setup_file(company, setup, "gangamai_setup_isoxml.zip", "ISOXML")
     log.append({"endpoint": f"POST /companies/{company}/files (ISOXML setup)", "status": resp.status_code})
@@ -199,8 +225,8 @@ def cmd_fleet(start: str, end: str, company: str = "", profile: str = "") -> Non
     if not start or not end:
         sys.exit("fleet needs --start and --end (UTC, e.g. 2026-12-08T00:00:00Z)")
     start, end = _utc(start), _utc(end)
-    meta = token_store.load_tokens_into_memory()
-    c = CNHFieldOpsClient(config=get_cnh_config())
+    meta = token_store.load_tokens_into_memory(ENV)
+    c = CNHFieldOpsClient(config=_config())
     log: List[Dict[str, Any]] = []
     if meta.get("has_refresh_token"):
         try:
@@ -263,7 +289,12 @@ def main() -> None:
     ap.add_argument("--redirect-url", default="")
     ap.add_argument("--company", default="")
     ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--env", default="", choices=["", "staging", "production"],
+                    help="CNH environment (default: CNH_ENVIRONMENT / CNH_ENV, else staging)")
+    ap.add_argument("--allow-production-writes", action="store_true",
+                    help="explicitly allow non-GET API calls in production")
     a = ap.parse_args()
+    _select_environment(a.env, a.allow_production_writes)
     if a.cmd == "check":
         cmd_check()
     elif a.cmd == "auth-url":
