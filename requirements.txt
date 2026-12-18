@@ -16,3 +16,4 @@ openpyxl>=3.1.2
 
 aiofiles>=23.2.1
 cryptography>=42.0.0     # Fernet-encrypted Deere token store on Linux/Render (integrations/johndeere_caneos/token_store.py)
+chidflow @ git+https://github.com/rushikeshikshu-pixel/chidflow-.git@16dc83c  # Guard, auth, and scoped vault primitives for Deere Production
