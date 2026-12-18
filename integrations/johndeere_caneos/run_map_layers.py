@@ -5,7 +5,8 @@ Usage (from repo root):
   python -m integrations.johndeere_caneos.run_map_layers plan                 # read-only GETs + local PNG render
   python -m integrations.johndeere_caneos.run_map_layers apply [--max-layers N] [--plot 29076]
   python -m integrations.johndeere_caneos.run_map_layers verify               # read-only GETs, non-partial check
-Never prints tokens. Sandbox only. Progress (no secrets) is appended to %LOCALAPPDATA%\\caneos_deere\\maplayer_progress.md
+Never prints tokens. Sandbox by default; production only with --env production (or DEERE_ENVIRONMENT=production),
+  an explicit --org-id, and for apply also --allow-production-writes. Progress (no secrets) is appended to %LOCALAPPDATA%\\caneos_deere\\maplayer_progress.md
 """
 from __future__ import annotations
 
@@ -25,16 +26,38 @@ import requests  # noqa: E402
 
 from integrations.johndeere_caneos import token_store  # noqa: E402
 from integrations.johndeere_caneos.client import DeereOperationsClient  # noqa: E402
-from integrations.johndeere_caneos.config import get_deere_config  # noqa: E402
+from integrations.johndeere_caneos.config import (  # noqa: E402
+    expected_api_host,
+    get_deere_config,
+    production_writes_allowed,
+)
 from integrations.johndeere_caneos.exporter import build_caneos_field_payloads  # noqa: E402
 from integrations.johndeere_caneos.map_layers import build_layer_spec, render_png  # noqa: E402
 
-ORG_ID = "10679060"
+SANDBOX_ORG_ID = "10679060"
+ORG_ID = SANDBOX_ORG_ID
 EXPECTED_PLOTS = {29076, 23358, 17827}
 STATE_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "caneos_deere"
 PROGRESS = STATE_DIR / "maplayer_progress.md"
 RESULTS = STATE_DIR / "maplayer_results.json"
 PNG_DIR = STATE_DIR / "maplayer_png"
+
+
+def configure_target(environment: str, org_id: str) -> None:
+    """Selects org and per-environment progress/results files. Production never falls back to the sandbox org."""
+    global ORG_ID, PROGRESS, RESULTS, PNG_DIR
+    if environment == "production":
+        if not org_id:
+            sys.exit("Refusing: PRODUCTION map layers need an explicit --org-id.")
+        ORG_ID = org_id
+        PROGRESS = STATE_DIR / "maplayer_progress.production.md"
+        RESULTS = STATE_DIR / "maplayer_results.production.json"
+        PNG_DIR = STATE_DIR / "maplayer_png_production"
+    else:
+        ORG_ID = org_id or SANDBOX_ORG_ID
+        PROGRESS = STATE_DIR / "maplayer_progress.md"
+        RESULTS = STATE_DIR / "maplayer_results.json"
+        PNG_DIR = STATE_DIR / "maplayer_png"
 
 
 def note(msg: str) -> None:
@@ -54,12 +77,12 @@ def save_results(res: Dict[str, Any]) -> None:
     RESULTS.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
 
-def make_client() -> DeereOperationsClient:
+def make_client(read_only: bool = False) -> DeereOperationsClient:
     cfg = get_deere_config()
-    if cfg.environment != "sandbox" or "sandboxapi.deere.com" not in cfg.api_base_url:
-        sys.exit("Refusing: not the Deere SANDBOX environment.")
-    meta = token_store.load_tokens_into_vault()
-    client = DeereOperationsClient(config=cfg)
+    if expected_api_host(cfg.environment) not in cfg.api_base_url:
+        sys.exit(f"Refusing: API base URL does not match the Deere {cfg.environment} environment.")
+    meta = token_store.load_tokens_into_vault()  # loads only the token file of cfg.environment
+    client = DeereOperationsClient(config=cfg, read_only=True if read_only else None)
     client.token_expires_at = meta.get("expires_at")
     return client
 
@@ -239,8 +262,21 @@ def main() -> None:
     ap.add_argument("cmd", choices=["plan", "apply", "verify"])
     ap.add_argument("--plot", type=int, default=0)
     ap.add_argument("--max-layers", type=int, default=9)
+    ap.add_argument("--env", choices=["sandbox", "production"], default="", help="Default: sandbox")
+    ap.add_argument("--org-id", default="", help="Deere org id (required for production)")
+    ap.add_argument("--allow-production-writes", action="store_true", help="Required for apply in production")
     a = ap.parse_args()
-    client = make_client()
+    if a.env:
+        os.environ["DEERE_ENVIRONMENT"] = a.env
+    if a.allow_production_writes:
+        os.environ["DEERE_ALLOW_PRODUCTION_WRITES"] = "1"
+    env = get_deere_config().environment
+    configure_target(env, a.org_id.strip())
+    if a.cmd == "apply" and env == "production" and not production_writes_allowed():
+        sys.exit("Refusing: PRODUCTION apply writes to a real org; pass --allow-production-writes.")
+    # plan/verify are read-only; enforce it at the client too so they can never write.
+    client = make_client(read_only=a.cmd != "apply")
+    note(f"{a.cmd}: env={env} org={ORG_ID}")
     if a.cmd == "plan":
         cmd_plan(client)
     elif a.cmd == "apply":

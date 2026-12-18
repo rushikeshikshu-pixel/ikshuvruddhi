@@ -16,15 +16,18 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import requests
 
 from integrations.johndeere_caneos.config import (
     TICKET_4703312_DIR,
     DeereConfig,
+    expected_api_host,
     generate_pkce_pair,
     get_deere_config,
+    production_writes_allowed,
+    vault_token_key,
     resolve_vault_secret,
     store_org_tokens,
 )
@@ -55,8 +58,10 @@ class DeereOperationsClient:
         config: Optional[DeereConfig] = None,
         audit_dir: Optional[Path] = None,
         session: Optional[requests.Session] = None,
+        read_only: Optional[bool] = None,
     ) -> None:
         self.config = config or get_deere_config()
+        self.read_only = self.config.read_only if read_only is None else bool(read_only)
         self.audit_dir = Path(audit_dir) if audit_dir else TICKET_4703312_DIR
         self.audit_dir.mkdir(parents=True, exist_ok=True)
         self.audit_log_path = self.audit_dir / "api_audit_log.jsonl"
@@ -153,6 +158,7 @@ class DeereOperationsClient:
             org_key=org_key,
             access_token=tokens.get("access_token", ""),
             refresh_token=tokens.get("refresh_token", ""),
+            environment=self.config.environment,
         )
         if tokens.get("expires_in"):
             self.token_expires_at = time.time() + float(tokens["expires_in"])
@@ -222,7 +228,26 @@ class DeereOperationsClient:
     REFRESH_SKEW_SECONDS = 300
 
     def _refresh_vault_key(self) -> str:
-        return f"DEERE_REFRESH_TOKEN_{self.TOKEN_ORG_KEY}"
+        return vault_token_key("REFRESH", self.TOKEN_ORG_KEY, self.config.environment)
+
+    def _access_vault_key(self) -> str:
+        return vault_token_key("ACCESS", self.TOKEN_ORG_KEY, self.config.environment)
+
+    def _check_environment_guard(self, method: str, url: str) -> None:
+        """Keeps calls on the host of the selected environment; production writes need an explicit opt-in."""
+        env = self.config.environment
+        host = (urlparse(url).hostname or "").lower()
+        if host != expected_api_host(env) and host != (urlparse(self.config.api_base_url).hostname or "").lower():
+            raise PermissionError(f"Refusing Deere call to {host!r}: not the {env} API host.")
+        if (
+            env == "production"
+            and method.upper() not in ("GET", "HEAD", "OPTIONS")
+            and not production_writes_allowed()
+        ):
+            raise PermissionError(
+                f"Deere PRODUCTION write blocked ({method.upper()} {urlparse(url).path}); set "
+                "DEERE_ALLOW_PRODUCTION_WRITES=1 or pass --allow-production-writes to allow it."
+            )
 
     def _can_refresh(self) -> bool:
         return bool(resolve_vault_secret(self._refresh_vault_key(), tool_name="deere_oauth_exchange"))
@@ -282,7 +307,10 @@ class DeereOperationsClient:
         if not new_access:
             raise RuntimeError("Deere refresh response contained no access_token.")
         new_refresh = tokens.get("refresh_token") or old_refresh  # Deere may or may not rotate it
-        store_org_tokens(org_key=self.TOKEN_ORG_KEY, access_token=new_access, refresh_token=new_refresh)
+        store_org_tokens(
+            org_key=self.TOKEN_ORG_KEY, access_token=new_access, refresh_token=new_refresh,
+            environment=self.config.environment,
+        )
         expires_in = tokens.get("expires_in")
         self.token_expires_at = (time.time() + float(expires_in)) if expires_in else None
         persisted = True
@@ -315,14 +343,19 @@ class DeereOperationsClient:
         On HTTP 401 (or when the access token is about to expire) the stored refresh token is used once to get a
         new access token, then the call is retried a single time.
         """
+        if self.read_only and method.upper() not in ("GET", "HEAD", "OPTIONS"):
+            raise PermissionError(
+                f"DeereOperationsClient is in read-only mode (Day-1 trust wedge); blocked {method.upper()} {path}"
+            )
         if access_token:  # legacy callers: move the raw token into the vault, never into headers
-            store_org_tokens(self.TOKEN_ORG_KEY, access_token)
-        vault_key = f"DEERE_ACCESS_TOKEN_{self.TOKEN_ORG_KEY}"
+            store_org_tokens(self.TOKEN_ORG_KEY, access_token, environment=self.config.environment)
+        vault_key = self._access_vault_key()
         self._maybe_refresh_for_expiry()
         if not resolve_vault_secret(vault_key, tool_name="deere_api_sync"):
             raise RuntimeError(f"No Deere access token found in CredentialVault under '{vault_key}'.")
 
         url = path if path.startswith("http") else f"{self.config.api_base_url}{path}"
+        self._check_environment_guard(method, url)
         headers = {
             "Authorization": f"Bearer $CREDENTIAL{{{vault_key}}}",
             "Accept": self.DEERE_ACCEPT,
@@ -424,6 +457,17 @@ class DeereOperationsClient:
 
     def list_map_layer_file_resources(self, org_id: str, map_layer_id: str) -> List[Dict[str, Any]]:
         return self._list_all(f"/mapLayers/{map_layer_id}/fileResources", org_id)
+
+    def list_field_operations(
+        self, org_id: str, field_id: str, *, operation_type: Optional[str] = None
+    ) -> List[Dict[str, Any]]:
+        """Lists Operations Center fieldOperations (e.g. Harvest) for a field."""
+        suffix = f"?fieldOperationType={operation_type}" if operation_type else ""
+        return self._list_all(f"/organizations/{org_id}/fields/{field_id}/fieldOperations{suffix}", org_id)
+
+    def get_field_operation_measurements(self, org_id: str, operation_id: str) -> List[Dict[str, Any]]:
+        """Lists measurementTypes (Harvest Monitor yield, fuel, SmartClean trash/loss) for an operation."""
+        return self._list_all(f"/fieldOperations/{operation_id}/measurementTypes", org_id)
 
     def create_field(
         self,

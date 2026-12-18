@@ -398,6 +398,16 @@ def run_ticket_4703312_sync(
         incremental=incremental,
     )
     client = DeereOperationsClient(audit_dir=out_dir)
+    if live and client.config.environment == "production":
+        from integrations.johndeere_caneos.config import production_writes_allowed
+
+        if not production_writes_allowed():
+            raise PermissionError(
+                "Deere PRODUCTION live sync writes to a real customer org; set DEERE_ALLOW_PRODUCTION_WRITES=1 "
+                "or pass --allow-production-writes."
+            )
+        if not org_id or org_id == "sandbox-org":
+            raise ValueError("Deere PRODUCTION live sync needs an explicit --org-id (not the 'sandbox-org' placeholder).")
 
     synced_fields: List[Dict[str, Any]] = []
     now_utc = datetime.now(timezone.utc).isoformat()
@@ -547,7 +557,15 @@ def main() -> None:
     parser.add_argument("--plots", type=int, default=3)
     parser.add_argument("--live", action="store_true", help="Push live to Deere Sandbox/Prod API")
     parser.add_argument("--incremental", action="store_true", help="Sync only new or changed plots since last run")
+    parser.add_argument("--env", choices=["sandbox", "production"], default="", help="Default: sandbox")
+    parser.add_argument("--allow-production-writes", action="store_true")
     args = parser.parse_args()
+    import os
+
+    if args.env:
+        os.environ["DEERE_ENVIRONMENT"] = args.env
+    if args.allow_production_writes:
+        os.environ["DEERE_ALLOW_PRODUCTION_WRITES"] = "1"
     result = run_ticket_4703312_sync(
         org_id=args.org_id,
         max_plots=args.plots,

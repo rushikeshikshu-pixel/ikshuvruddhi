@@ -5,30 +5,20 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
-import pytest
-
 from fastapi.testclient import TestClient
 
+import backend_main
 from chidflow.models import AuditReceipt
 from chidflow.proof import ClearinghouseSigner
 from integrations.johndeere_caneos.client import DeereOperationsClient
 from integrations.johndeere_caneos.config import DeereConfig, resolve_vault_secret
-from integrations.johndeere_caneos.routes import create_app
 from integrations.johndeere_caneos.exporter import (
     build_caneos_field_payloads,
     run_ticket_4703312_sync,
 )
 from ml.chidflow_bridge import AUTH_VERIFIER, CREDENTIAL_VAULT, ChidFlowPolicyDenied
 
-client = TestClient(create_app())
-
-# The real Gangamai standing register is a large local data file (data/ is git-ignored), so the tests that read it
-# are skipped on a clean checkout and run wherever the file exists.
-from integrations.johndeere_caneos.exporter import DEFAULT_REGISTER_CSV  # noqa: E402
-
-needs_register = pytest.mark.skipif(
-    not DEFAULT_REGISTER_CSV.exists(), reason=f"standing register not present: {DEFAULT_REGISTER_CSV.name}"
-)
+client = TestClient(backend_main.app)
 
 
 def test_pkce_oauth_and_vault_scrubbing(tmp_path):
@@ -95,7 +85,6 @@ def test_pkce_oauth_and_vault_scrubbing(tmp_path):
     assert last_entry["vaep_public_key"].startswith("ed25519:")
 
 
-@needs_register
 def test_build_real_gangamai_3_map_layers_and_dry_run_bundle(tmp_path):
     payloads = build_caneos_field_payloads(max_plots=3)
     assert len(payloads) == 3
@@ -120,7 +109,6 @@ def test_build_real_gangamai_3_map_layers_and_dry_run_bundle(tmp_path):
     assert ClearinghouseSigner.verify_receipt_with_public_key(receipt) is True
 
 
-@needs_register
 def test_fastapi_deere_endpoints_and_guards(tmp_path, monkeypatch):
     # Never write staging files/bundles/sync state into the real outputs folder.
     import integrations.johndeere_caneos.exporter as exporter_mod
@@ -231,7 +219,6 @@ def test_incremental_sync_skips_unchanged_and_syncs_changed(tmp_path):
     assert [f["plot_id"] for f in third["fields"]] == [102]
 
 
-@needs_register
 def test_deere_export_enforces_chidflow_bounds_and_provenance(tmp_path):
     import pytest
 
@@ -307,3 +294,127 @@ def test_upload_file_resource_sends_raw_bytes_guarded(tmp_path):
     assert kwargs["headers"]["Content-Type"] == "application/octet-stream"
     entry = json.loads(deere.audit_log_path.read_text(encoding="utf-8").splitlines()[-1])
     assert entry["method"] == "PUT" and entry["status_code"] == 204 and entry["chidflow_guarded"] is True
+
+
+# --- Sandbox default / explicit production selection / token-store separation / production write rails ---------
+import os as _os  # noqa: E402
+import pytest  # noqa: E402
+
+from integrations.johndeere_caneos import token_store as _ts  # noqa: E402
+from integrations.johndeere_caneos import run_map_layers as _rml  # noqa: E402
+from integrations.johndeere_caneos.config import get_deere_config as _get_cfg  # noqa: E402
+
+_ENV_VARS = ("DEERE_ENVIRONMENT", "DEERE_ENV", "DEERE_API_BASE_URL", "DEERE_ALLOW_PRODUCTION_WRITES")
+
+
+@pytest.fixture
+def clean_env(monkeypatch):
+    for k in _ENV_VARS:
+        monkeypatch.delenv(k, raising=False)
+    return monkeypatch
+
+
+def test_sandbox_is_default(clean_env):
+    cfg = _get_cfg()
+    assert cfg.environment == "sandbox"
+    assert cfg.api_base_url == "https://sandboxapi.deere.com/platform"
+
+
+def test_explicit_production_switches_endpoints(clean_env):
+    clean_env.setenv("DEERE_ENVIRONMENT", "production")
+    cfg = _get_cfg()
+    assert cfg.environment == "production"
+    assert cfg.api_base_url == "https://partnerapi.deere.com/platform"
+    clean_env.delenv("DEERE_ENVIRONMENT")
+    clean_env.setenv("DEERE_ENV", "production")  # alias
+    assert _get_cfg().api_base_url == "https://partnerapi.deere.com/platform"
+
+
+def test_environment_and_api_host_must_match(clean_env):
+    import pytest as _pytest
+
+    clean_env.setenv("DEERE_API_BASE_URL", "https://partnerapi.deere.com/platform")  # sandbox default + prod URL
+    with _pytest.raises(ValueError):
+        _get_cfg()
+    clean_env.setenv("DEERE_ENVIRONMENT", "staging")
+    with _pytest.raises(ValueError):
+        _get_cfg()
+
+
+def _fake_crypt(monkeypatch, tmp_path):
+    monkeypatch.setattr(_ts, "_crypt", lambda data, protect: data)
+    monkeypatch.setattr(_ts, "TOKEN_DIR", tmp_path)
+    monkeypatch.setattr(_ts, "TOKEN_FILE", tmp_path / "tokens.dpapi")
+    monkeypatch.setattr(_ts, "PRODUCTION_TOKEN_FILE", tmp_path / "tokens.production.dpapi")
+    monkeypatch.setattr(_ts, "LEGACY_PLAINTEXT_FILE", tmp_path / "tokens.json")
+
+
+def test_sandbox_and_production_token_stores_are_separate(clean_env, tmp_path):
+    _fake_crypt(clean_env, tmp_path)
+    _ts.save_tokens("default", "sbx-access", "sbx-refresh")
+    clean_env.setenv("DEERE_ENVIRONMENT", "production")
+    with pytest.raises(RuntimeError):  # production never falls back to the sandbox token file
+        _ts.load_tokens_into_vault()
+    _ts.save_tokens("default", "prod-access", "prod-refresh")
+    assert (tmp_path / "tokens.dpapi").exists() and (tmp_path / "tokens.production.dpapi").exists()
+    assert _ts._read("sandbox")["access_token"] == "sbx-access"
+    assert _ts._read("production")["access_token"] == "prod-access"
+    meta = _ts.load_tokens_into_vault()
+    assert meta["environment"] == "production"
+    assert resolve_vault_secret("DEERE_PRODUCTION_ACCESS_TOKEN_default") == "prod-access"
+    clean_env.delenv("DEERE_ENVIRONMENT")
+    meta = _ts.load_tokens_into_vault()
+    assert meta["environment"] == "sandbox"
+    assert resolve_vault_secret("DEERE_ACCESS_TOKEN_default") == "sbx-access"
+
+
+def _prod_client(tmp_path, environment):
+    cfg = DeereConfig(
+        client_id="cid", environment=environment,
+        api_base_url=("https://partnerapi.deere.com/platform" if environment == "production"
+                      else "https://sandboxapi.deere.com/platform"),
+        authorize_url="https://x/a", token_url="https://x/t", redirect_uri="http://localhost:9090/callback", scopes="ag3",
+    )
+    session = MagicMock()
+    return DeereOperationsClient(config=cfg, audit_dir=tmp_path, session=session), session
+
+
+def test_production_writes_blocked_without_opt_in(clean_env, tmp_path):
+    deere, session = _prod_client(tmp_path, "production")
+    with pytest.raises(PermissionError):
+        deere.request_json("POST", "/organizations/1/fields", org_id="1", json_body={})
+    session.request.assert_not_called()
+
+
+def test_production_writes_allowed_with_opt_in_and_sandbox_unaffected(clean_env, tmp_path):
+    clean_env.setenv("DEERE_ALLOW_PRODUCTION_WRITES", "1")
+    deere, session = _prod_client(tmp_path, "production")
+    deere._check_environment_guard("POST", "https://partnerapi.deere.com/platform/organizations/1/fields")
+    with pytest.raises(PermissionError):  # production client must not send tokens to the sandbox host
+        deere._check_environment_guard("GET", "https://sandboxapi.deere.com/platform/organizations")
+    sbx, _ = _prod_client(tmp_path, "sandbox")
+    clean_env.delenv("DEERE_ALLOW_PRODUCTION_WRITES")
+    sbx._check_environment_guard("POST", "https://sandboxapi.deere.com/platform/organizations/1/fields")
+
+
+def test_exporter_production_live_requires_opt_in_and_org(clean_env, tmp_path):
+    clean_env.setenv("DEERE_ENVIRONMENT", "production")
+    with pytest.raises(PermissionError):
+        run_ticket_4703312_sync(org_id="123", max_plots=1, live=True, output_dir=tmp_path)
+    clean_env.setenv("DEERE_ALLOW_PRODUCTION_WRITES", "1")
+    with pytest.raises(ValueError):
+        run_ticket_4703312_sync(org_id="sandbox-org", max_plots=1, live=True, output_dir=tmp_path)
+    bundle = run_ticket_4703312_sync(org_id="sandbox-org", max_plots=1, live=False, output_dir=tmp_path)
+    assert bundle["mode"] == "DRY_RUN"
+
+
+def test_map_layers_production_target_requires_org_and_uses_separate_state(clean_env, tmp_path, monkeypatch):
+    monkeypatch.setattr(_rml, "STATE_DIR", tmp_path)
+    with pytest.raises(SystemExit):
+        _rml.configure_target("production", "")
+    _rml.configure_target("production", "555")
+    assert _rml.ORG_ID == "555"
+    assert _rml.RESULTS.name == "maplayer_results.production.json"
+    _rml.configure_target("sandbox", "")
+    assert _rml.ORG_ID == _rml.SANDBOX_ORG_ID == "10679060"
+    assert _rml.RESULTS.name == "maplayer_results.json"

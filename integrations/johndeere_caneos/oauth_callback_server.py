@@ -53,8 +53,12 @@ def _persist(org_key: str, access_token: str, refresh_token: str = "") -> None:
 client_mod.store_org_tokens = _persist  # client.exchange_code_for_tokens calls this by module-global name
 
 CFG = get_deere_config()
-if CFG.environment != "sandbox" or "sandboxapi.deere.com" not in CFG.api_base_url:
-    sys.exit("Refusing to run: config is not the Deere SANDBOX environment.")
+from integrations.johndeere_caneos.config import expected_api_host  # noqa: E402
+
+if expected_api_host(CFG.environment) not in CFG.api_base_url:
+    sys.exit(f"Refusing to run: API base URL does not match the Deere {CFG.environment} environment.")
+# Tokens are saved by token_store into the file for CFG.environment (sandbox: tokens.dpapi, production:
+# tokens.production.dpapi). Production sign-in only happens when DEERE_ENVIRONMENT=production is set explicitly.
 CLIENT = DeereOperationsClient(config=CFG)
 AUTH = CLIENT.create_authorization_request(state=f"caneos_{secrets.token_urlsafe(16)}")
 
