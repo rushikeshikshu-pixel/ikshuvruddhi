@@ -44,11 +44,13 @@ export function areaToHectares(area: unknown): number | null {
   if (!item) return null;
   const value = Number(item.valueAsDouble ?? item.value);
   if (!Number.isFinite(value)) return null;
-  const unit = String(item.unit || "ha").toLowerCase();
+  const unit = String(item.unit || "").trim().toLowerCase();
+  if (!unit) return null;
   if (unit === "ha" || unit === "hectare" || unit === "hectares") return value;
   if (unit === "ac" || unit === "acre" || unit === "acres") return value * 0.40468564224;
-  if (unit === "m2" || unit === "sqm") return value / 10000;
-  return value;
+  if (unit === "[acr_us]" || unit === "acr") return value * 0.40468564224;
+  if (unit === "m2" || unit === "sqm" || unit === "m^2") return value / 10000;
+  return null;
 }
 
 export function convertDeereBoundary(boundary: unknown): ConvertedBoundary {

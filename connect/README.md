@@ -83,7 +83,9 @@ An hourly scheduled handler deletes expired sessions, best-effort revokes their 
 
 Staff create a mill and a one-time invite with the private API below. The mill opens `/connect/mill?invite=...`, sees Portuguese or English copy that CaneOS keeps read access until disconnect, and connects John Deere. The Worker stores AES-GCM encrypted tokens on a mill connection that survives the 7-day browser session. Granted organizations are bound to that mill only.
 
-The mill can disconnect immediately after connecting, or later with a staff-issued management link. Staff can revoke. Both paths delete stored tokens and best-effort revoke the refresh token.
+After Deere returns, the mill confirms which granted organizations this mill shares. Organizations come from `/organizations` link relations. The same Deere organization cannot be bound to two mills.
+
+The mill can disconnect immediately after connecting, or later with a staff-issued management link, including after the browser session expires. Staff can revoke. Both paths delete stored tokens and best-effort revoke the refresh token.
 
 Anonymous `/connect` and CNH stay on the original session flow.
 
@@ -112,7 +114,7 @@ curl -sS "$ORIGIN/connect/staff/mills/$MILL_ID/fields" -H "Authorization: Bearer
 curl -sS -X POST "$ORIGIN/connect/staff/mills/$MILL_ID/revoke" -H "Authorization: Bearer $STAFF_API_SECRET"
 ```
 
-The export is GeoJSON with field id, name, farm, and area. Active Deere boundaries are converted from multipolygons and rings, including interior holes and the passable flag. Fields without an active boundary are listed in `fieldsWithoutBoundary`. Each request stays inside the Workers subrequest budget; clients must page with `cursor`.
+The export is GeoJSON with field id, name, farm, and area. Each page calls `/organizations/{orgId}/fields?embed=farms,activeBoundary&itemLimit=50&recordFilter=AVAILABLE` and converts the embedded active boundary from multipolygons and rings, including interior holes and the passable flag. Unknown area units are left blank rather than assumed to be hectares. Fields without an active boundary are listed in `fieldsWithoutBoundary`. The cursor stores only org index, page offset, and field skip. Clients must page until `nextCursor` is null.
 
 Scopes stay `org1 ag1 offline_access`. The Worker does not request harvest or operations data and does not write to Deere.
 

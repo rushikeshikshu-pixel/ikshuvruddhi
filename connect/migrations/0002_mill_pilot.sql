@@ -53,3 +53,4 @@ CREATE INDEX idx_mill_invites_mill ON mill_invites (mill_id);
 CREATE INDEX idx_mill_invites_hash ON mill_invites (token_hash);
 CREATE INDEX idx_mill_connections_session ON mill_connections (connecting_session_hash);
 CREATE INDEX idx_oauth_states_mill ON oauth_states (mill_id);
+CREATE UNIQUE INDEX idx_mill_orgs_org ON mill_orgs (org_id);

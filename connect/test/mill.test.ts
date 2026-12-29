@@ -73,25 +73,89 @@ function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: 
     if (url.includes("/organizations?") || url.endsWith("/organizations")) {
       return Response.json({ total: orgs.length, values: orgs, links: [] });
     }
+    if (url.includes("/fields/") && url.includes("/boundaries")) {
+      return Response.json({ total: 0, values: [], links: [] });
+    }
     if (url.includes("/fields")) {
       const pages = options.fieldPages || 1;
-      const page = url.includes("pageOffset=") ? Number(new URL(url).searchParams.get("pageOffset") || "0") / 100 : 0;
-      const next =
-        page + 1 < pages
-          ? [{ rel: "nextPage", uri: `https://partnerapi.deere.com/platform/organizations/11/fields?itemLimit=100&pageOffset=${(page + 1) * 100}` }]
+      const parsed = new URL(url);
+      const pageSize = Number(parsed.searchParams.get("itemLimit") || "50");
+      const pageOffset = Number(parsed.searchParams.get("pageOffset") || "0");
+      const page = Math.floor(pageOffset / pageSize);
+      const unicode = "Talhão São João";
+      if (pages === 1) {
+        return Response.json({
+          total: 2,
+          values: [
+            {
+              id: "f1",
+              name: unicode,
+              farms: { farms: [{ name: "Fazenda" }] },
+              activeBoundary: {
+                active: true,
+                area: { valueAsDouble: 10, unit: "ha" },
+                multipolygons: [
+                  {
+                    rings: [
+                      {
+                        type: "exterior",
+                        passable: false,
+                        points: [
+                          { lat: -21.32, lon: -48.06 },
+                          { lat: -21.32, lon: -48.05 },
+                          { lat: -21.33, lon: -48.05 },
+                          { lat: -21.32, lon: -48.06 },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+            { id: "f2", name: "Field 2", farms: { farms: [{ name: "Fazenda" }] } },
+          ],
+          links: [],
+        });
+      }
+      const start = pageOffset;
+      const values = [];
+      for (let i = 0; i < pageSize && start + i < pages; i += 1) {
+        const n = start + i + 1;
+        values.push({
+          id: `f${n}`,
+          name: n === 1 ? unicode : `Field ${n}`,
+          farms: { farms: [{ name: "Fazenda" }] },
+          activeBoundary:
+            n === 1
+              ? {
+                  active: true,
+                  area: { valueAsDouble: 10, unit: "ha" },
+                  multipolygons: [
+                    {
+                      rings: [
+                        {
+                          type: "exterior",
+                          passable: false,
+                          points: [
+                            { lat: -21.32, lon: -48.06 },
+                            { lat: -21.32, lon: -48.05 },
+                            { lat: -21.33, lon: -48.05 },
+                            { lat: -21.32, lon: -48.06 },
+                          ],
+                        },
+                      ],
+                    },
+                  ],
+                }
+              : undefined,
+        });
+      }
+      const nextOffset = pageOffset + pageSize;
+      const links =
+        nextOffset < pages
+          ? [{ rel: "nextPage", uri: `https://partnerapi.deere.com/platform/organizations/11/fields?itemLimit=${pageSize}&pageOffset=${nextOffset}` }]
           : [];
-      const values =
-        pages === 1
-          ? [
-              { id: "f1", name: "Field 1", farms: { farms: [{ name: "Fazenda" }] } },
-              { id: "f2", name: "Field 2", farms: { farms: [{ name: "Fazenda" }] } },
-            ]
-          : [{ id: `f${page + 1}`, name: `Field ${page + 1}`, farms: { farms: [{ name: "Fazenda" }] } }];
-      return Response.json({
-        total: pages === 1 ? 2 : pages,
-        values,
-        links: next,
-      });
+      return Response.json({ total: pages, values, links });
     }
     if (url.includes("/boundaries")) {
       return Response.json({
@@ -141,6 +205,21 @@ async function connectMill(appEnv: AppEnv, inviteUrl: string, fetchMock: typeof 
     appEnv,
     fetchMock,
   );
+  if (callback.status === 200) {
+    await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/mill/orgs", {
+        method: "POST",
+        headers: {
+          Cookie: cookie,
+          Origin: "https://ikshuintelligence.com",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: "org=11&lang=pt",
+      }),
+      appEnv,
+      fetchMock,
+    );
+  }
   return { cookie, callback, invite };
 }
 
@@ -194,6 +273,40 @@ describe("mill invites and isolation", () => {
     expect(reuse.status).toBe(410);
   });
 
+  it("does not burn an invite when a preview bot opens the URL or consent is denied", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const created = await createMill(appEnv);
+    const invite = new URL(created.inviteUrl).searchParams.get("invite") || "";
+    const preview = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/mill?invite=${encodeURIComponent(invite)}`, {
+        headers: { "User-Agent": "Slackbot-LinkExpanding 1.0" },
+      }),
+      appEnv,
+    );
+    expect(preview.status).toBe(200);
+    expect([...db.invites.values()][0].used_at).toBeNull();
+    const started = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/mill/start?invite=${encodeURIComponent(invite)}&lang=pt`),
+      appEnv,
+    );
+    const cookie = cookieFrom(started);
+    const state = new URL(started.headers.get("Location") || "").searchParams.get("state") || "";
+    const denied = await handleRequest(
+      new Request(`https://ikshuintelligence.com/callback?error=access_denied&state=${state}`, { headers: { Cookie: cookie } }),
+      appEnv,
+    );
+    expect(denied.status).toBe(303);
+    expect([...db.invites.values()][0].used_at).toBeNull();
+    const retry = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/mill/start?invite=${encodeURIComponent(invite)}`, {
+        headers: { Cookie: cookie },
+      }),
+      appEnv,
+    );
+    expect(retry.status).toBe(303);
+  });
+
   it("does not let one mill see or overwrite another mill", async () => {
     const db = new MemoryD1();
     const appEnv = env(db);
@@ -215,6 +328,19 @@ describe("mill invites and isolation", () => {
     expect(exportB.status).toBe(404);
     expect(db.millConnections.size).toBe(1);
     expect([...db.millConnections.values()][0].mill_id).toBe(millA.mill.id);
+  });
+
+  it("does not bind the same Deere organization to two mills", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const millA = await createMill(appEnv, "Usina A");
+    const millB = await createMill(appEnv, "Usina B");
+    const { fetchMock } = deereMock();
+    await connectMill(appEnv, millA.inviteUrl, fetchMock);
+    const second = await connectMill(appEnv, millB.inviteUrl, fetchMock);
+    expect(db.millOrgs.size).toBe(1);
+    expect([...db.millOrgs.values()][0].mill_id).toBe(millA.mill.id);
+    expect(second.callback.status).toBe(200);
   });
 });
 
@@ -267,6 +393,17 @@ describe("durable mill connections", () => {
     );
     expect(failed.status).toBe(401);
     expect(row.status).toBe("needs_reconnect");
+
+    row.status = "connected";
+    row.token_expires_at = Date.now() - 1000;
+    const transient = deereMock({ refreshStatus: 503 });
+    const unavailable = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields`, { headers: staffHeaders() }),
+      appEnv,
+      transient.fetchMock,
+    );
+    expect(unavailable.status).toBe(502);
+    expect(row.status).toBe("connected");
   });
 
   it("lets the mill disconnect with a management link", async () => {
@@ -284,6 +421,8 @@ describe("durable mill connections", () => {
     );
     const body = (await manage.json()) as { manageUrl: string };
     const token = new URL(body.manageUrl).searchParams.get("token") || "";
+    for (const session of db.sessions.values()) session.expires_at = Date.now() - 1;
+    await cleanupExpired(appEnv, fetchMock);
     const page = await handleRequest(
       new Request(`https://ikshuintelligence.com/connect/mill/manage?token=${encodeURIComponent(token)}&lang=en`),
       appEnv,
@@ -360,30 +499,43 @@ describe("boundary conversion and pagination", () => {
     expect(converted.geometry?.coordinates[0][0][0]).toEqual([-48.06, -21.32]);
     expect(converted.rings[1]).toEqual({ type: "interior", passable: true, pointCount: 4 });
     expect(converted.areaHa).toBe(8.2);
+    expect(convertDeereBoundary({ area: { valueAsDouble: 8.2, unit: "furlong" }, multipolygons: [] }).areaHa).toBeNull();
   });
 
-  it("paginates field export with a cursor", async () => {
+  it("paginates a few thousand fields with a small cursor and Unicode names", async () => {
     const db = new MemoryD1();
     const appEnv = env(db);
     const created = await createMill(appEnv);
-    const { fetchMock } = deereMock({ fieldPages: 45 });
+    const { fetchMock } = deereMock({ fieldPages: 2500 });
     await connectMill(appEnv, created.inviteUrl, fetchMock);
-    const first = await handleRequest(
-      new Request(`https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields`, { headers: staffHeaders() }),
-      appEnv,
-      fetchMock,
-    );
-    const page = await first.json();
-    expect(page.nextCursor).toBeTruthy();
-    const second = await handleRequest(
-      new Request(
-        `https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields?cursor=${encodeURIComponent(page.nextCursor)}`,
-        { headers: staffHeaders() },
-      ),
-      appEnv,
-      fetchMock,
-    );
-    const page2 = await second.json();
-    expect(page2.fieldsWithoutBoundary.length + page.fieldsWithoutBoundary.length).toBeGreaterThan(1);
+    let cursor: string | null = null;
+    let features = 0;
+    let missing = 0;
+    let pages = 0;
+    let sawUnicode = false;
+    do {
+      const url = cursor
+        ? `https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields?cursor=${encodeURIComponent(cursor)}`
+        : `https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields`;
+      const response = await handleRequest(new Request(url, { headers: staffHeaders() }), appEnv, fetchMock);
+      expect(response.status).toBe(200);
+      const page = (await response.json()) as {
+        features: { properties: { name: string } }[];
+        fieldsWithoutBoundary: unknown[];
+        nextCursor: string | null;
+      };
+      features += page.features.length;
+      missing += page.fieldsWithoutBoundary.length;
+      if (page.features.some((feature) => feature.properties.name.includes("Talhão"))) sawUnicode = true;
+      if (page.nextCursor) {
+        expect(page.nextCursor.length).toBeLessThan(200);
+        expect(page.nextCursor).not.toMatch(/Talh/);
+      }
+      cursor = page.nextCursor;
+      pages += 1;
+    } while (cursor && pages < 80);
+    expect(features + missing).toBe(2500);
+    expect(sawUnicode).toBe(true);
+    expect(pages).toBeGreaterThan(1);
   });
 });

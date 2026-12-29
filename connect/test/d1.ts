@@ -116,6 +116,10 @@ class MemoryStatement {
       );
       return row ? [clone(row)] : [];
     }
+    if (sql.startsWith("SELECT mill_id FROM mill_orgs WHERE org_id = ?")) {
+      const row = [...this.db.millOrgs.values()].find((item) => item.org_id === v[0]);
+      return row ? [{ mill_id: row.mill_id }] : [];
+    }
     if (sql.includes("FROM mill_orgs WHERE mill_id = ?")) {
       return [...this.db.millOrgs.values()]
         .filter((row) => row.mill_id === v[0])
@@ -294,6 +298,12 @@ class MemoryStatement {
       row.started_session_hash = v[0];
       return 1;
     }
+    if (sql.startsWith("UPDATE mill_invites SET started_session_hash = NULL")) {
+      const row = this.db.invites.get(String(v[0]));
+      if (!row || row.used_at) return 0;
+      row.started_session_hash = null;
+      return 1;
+    }
     if (sql.startsWith("UPDATE mill_invites SET used_at")) {
       const row = this.db.invites.get(String(v[1]));
       if (!row || row.used_at || Number(row.expires_at) <= Number(v[2])) return 0;
@@ -403,6 +413,8 @@ class MemoryStatement {
       return changes;
     }
     if (sql.startsWith("INSERT INTO mill_orgs")) {
+      const taken = [...this.db.millOrgs.values()].find((row) => row.org_id === v[1] && row.mill_id !== v[0]);
+      if (taken) throw new Error("unique_org");
       this.db.millOrgs.set(`${v[0]}:${v[1]}`, { mill_id: v[0], org_id: v[1], org_name: v[2] });
       return 1;
     }

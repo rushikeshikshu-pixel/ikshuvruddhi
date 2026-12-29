@@ -36,7 +36,7 @@ export async function handleMockProvider(request: Request): Promise<Response> {
     });
   }
 
-  if (path.includes("/platform/organizations") && path.endsWith("/boundaries")) {
+  if (path.includes("/platform/organizations") && path.endsWith("/boundaries") && !path.includes("/fields/")) {
     return jsonResponse({
       total: 1,
       values: [
@@ -80,12 +80,41 @@ export async function handleMockProvider(request: Request): Promise<Response> {
     });
   }
 
+  if (path.includes("/platform/organizations") && path.includes("/fields/") && path.endsWith("/boundaries")) {
+    return jsonResponse({ total: 0, values: [], links: [] });
+  }
+
   if (path.includes("/platform/organizations") && path.endsWith("/fields")) {
+    const embed = url.searchParams.get("embed") || "";
+    const northBoundary = embed.includes("activeBoundary")
+      ? {
+          id: "b1",
+          active: true,
+          area: { valueAsDouble: 12.5, unit: "ha" },
+          multipolygons: [
+            {
+              rings: [
+                {
+                  type: "exterior",
+                  passable: false,
+                  points: [
+                    { lat: -21.321, lon: -48.065 },
+                    { lat: -21.321, lon: -48.064 },
+                    { lat: -21.322, lon: -48.064 },
+                    { lat: -21.322, lon: -48.065 },
+                    { lat: -21.321, lon: -48.065 },
+                  ],
+                },
+              ],
+            },
+          ],
+        }
+      : undefined;
     return jsonResponse({
       total: 2,
       values: [
-        { id: "f1", name: "North field", farms: { farms: [{ id: "farm1", name: "Fazenda Norte" }] } },
-        { id: "f2", name: "South field", farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] } },
+        { id: "f1", name: "North field", farms: { farms: [{ id: "farm1", name: "Fazenda Norte" }] }, activeBoundary: northBoundary },
+        { id: "f2", name: "Talhão São João", farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] } },
       ],
       links: [],
     });

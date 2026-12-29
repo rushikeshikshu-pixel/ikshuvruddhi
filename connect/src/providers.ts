@@ -113,7 +113,8 @@ async function refreshTokens(
   });
   if (!response.ok) {
     logEvent("token_refresh_failed", { provider: runtime.id, status: response.status });
-    throw new ProviderError("token_refresh_failed", 401);
+    const rejected = response.status === 400 || response.status === 401 || response.status === 403;
+    throw new ProviderError("token_refresh_failed", rejected ? 401 : 502);
   }
   const json = (await response.json()) as Record<string, unknown>;
   const accessToken = String(json.access_token || "");
@@ -210,7 +211,8 @@ export async function refreshConnection(
     try {
       tokens = await refreshTokens(fetchImpl, runtime, refresh, Date.now());
     } catch (error) {
-      if (current.mill_id) await markMillNeedsReconnect(env.DB, current.id, current.mill_id, Date.now());
+      const rejected = error instanceof ProviderError && error.status === 401;
+      if (current.mill_id && rejected) await markMillNeedsReconnect(env.DB, current.id, current.mill_id, Date.now());
       throw error;
     }
     if (current.mill_id) {
@@ -342,6 +344,38 @@ export function deereConnectionsRedirect(connectionsUri: string, redirectUri: st
   } catch {
     return null;
   }
+}
+
+export interface DeereOrgAccess {
+  id: string;
+  name: string;
+  granted: boolean;
+  needsConnection: boolean;
+  connectionsUrl: string | null;
+}
+
+export async function listDeereOrganizations(
+  env: AppEnv,
+  fetchImpl: FetchLike,
+  runtime: ProviderRuntime,
+  connection: ConnectionRow,
+): Promise<DeereOrgAccess[]> {
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
+  const out: DeereOrgAccess[] = [];
+  for (const org of orgs.items) {
+    const item = named(org.id, org.name);
+    if (!item) continue;
+    const pendingUri = orgNeedsConnection(org);
+    out.push({
+      id: item.id,
+      name: item.name,
+      granted: !pendingUri,
+      needsConnection: Boolean(pendingUri),
+      connectionsUrl: pendingUri ? deereConnectionsRedirect(pendingUri, runtime.redirectUri) : null,
+    });
+  }
+  return out;
 }
 
 export async function findDeereConnectionsUrl(

@@ -1,18 +1,15 @@
 import { EXPORT_PAGE_BUDGET, type ProviderRuntime } from "./config";
-import { convertDeereBoundary, farmNameFromField, fieldIdFromBoundary } from "./boundaries";
+import { convertDeereBoundary, farmNameFromField } from "./boundaries";
 import { millConnectionAsProviderRow, getMillConnection, listMillOrgs } from "./millStore";
 import { ProviderError, getValidAccessToken, providerFetch, refreshConnection } from "./providers";
-import { decryptSecret } from "./crypto";
 import type { AppEnv, ConnectionRow, FetchLike, RequestBudget } from "./types";
+
+const PAGE_SIZE = 50;
 
 export interface ExportCursor {
   orgIndex: number;
-  fieldUrl: string | null;
-  boundaryUrl: string | null;
-  fieldsDone: boolean;
-  boundariesDone: boolean;
-  pendingFields: Record<string, { id: string; name: string; farm: string }>;
-  pendingBoundaries: Record<string, unknown>;
+  pageOffset: number;
+  fieldSkip: number;
 }
 
 export interface ExportPage {
@@ -25,37 +22,55 @@ export interface ExportPage {
 }
 
 function encodeCursor(cursor: ExportCursor): string {
-  return btoa(JSON.stringify(cursor)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const json = JSON.stringify(cursor);
+  const bytes = new TextEncoder().encode(json);
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 export function decodeCursor(raw: string | null): ExportCursor | null {
   if (!raw) return null;
   try {
     const padded = raw.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((raw.length + 3) % 4);
-    const parsed = JSON.parse(atob(padded)) as ExportCursor;
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as ExportCursor;
     if (!parsed || typeof parsed !== "object") return null;
     return {
-      orgIndex: Number(parsed.orgIndex) || 0,
-      fieldUrl: parsed.fieldUrl || null,
-      boundaryUrl: parsed.boundaryUrl || null,
-      fieldsDone: Boolean(parsed.fieldsDone),
-      boundariesDone: Boolean(parsed.boundariesDone),
-      pendingFields: parsed.pendingFields || {},
-      pendingBoundaries: parsed.pendingBoundaries || {},
+      orgIndex: Math.max(0, Number(parsed.orgIndex) || 0),
+      pageOffset: Math.max(0, Number(parsed.pageOffset) || 0),
+      fieldSkip: Math.max(0, Number(parsed.fieldSkip) || 0),
     };
   } catch {
     return null;
   }
 }
 
-function nextDeerePage(body: Record<string, unknown>, apiHost: string): string | null {
+export function orgScopedUrl(runtime: ProviderRuntime, orgId: string, pathAndQuery: string): string {
+  const url = new URL(`${runtime.apiBase}/organizations/${encodeURIComponent(orgId)}${pathAndQuery}`);
+  if (url.hostname !== runtime.apiHost) throw new ProviderError("blocked_host", 400);
+  const prefix = `/platform/organizations/${encodeURIComponent(orgId)}/`;
+  const mockPrefix = `/organizations/${encodeURIComponent(orgId)}/`;
+  if (!url.pathname.includes(prefix) && !url.pathname.includes(mockPrefix) && !url.pathname.endsWith(`/organizations/${encodeURIComponent(orgId)}/fields`) && !url.pathname.includes(`/organizations/${orgId}/`)) {
+    throw new ProviderError("cursor_org_mismatch", 400);
+  }
+  return url.toString();
+}
+
+function nextDeerePage(body: Record<string, unknown>, runtime: ProviderRuntime, orgId: string): string | null {
   const links = Array.isArray(body.links) ? body.links : [];
   for (const link of links) {
     if (link && typeof link === "object" && (link as { rel?: string }).rel === "nextPage") {
       const uri = String((link as { uri?: string }).uri || "");
       try {
         const parsed = new URL(uri);
-        if (parsed.hostname === apiHost) return parsed.toString();
+        if (parsed.hostname !== runtime.apiHost) return null;
+        if (!parsed.pathname.includes(`/organizations/${encodeURIComponent(orgId)}/`) && !parsed.pathname.includes(`/organizations/${orgId}/`)) {
+          return null;
+        }
+        return parsed.toString();
       } catch {
         return null;
       }
@@ -100,21 +115,17 @@ async function deereGet(
   return (await response.json()) as Record<string, unknown>;
 }
 
-function emptyCursor(orgs: string[], runtime: ProviderRuntime): ExportCursor {
-  const orgId = orgs[0];
-  return {
-    orgIndex: 0,
-    fieldUrl: orgId
-      ? `${runtime.apiBase}/organizations/${encodeURIComponent(orgId)}/fields?itemLimit=100&embed=farms&recordFilter=AVAILABLE`
-      : null,
-    boundaryUrl: orgId
-      ? `${runtime.apiBase}/organizations/${encodeURIComponent(orgId)}/boundaries?itemLimit=100&recordFilter=active`
-      : null,
-    fieldsDone: !orgId,
-    boundariesDone: !orgId,
-    pendingFields: {},
-    pendingBoundaries: {},
-  };
+function embeddedBoundary(field: Record<string, unknown>): unknown {
+  if (field.activeBoundary && typeof field.activeBoundary === "object") return field.activeBoundary;
+  const boundaries = field.boundaries;
+  if (boundaries && typeof boundaries === "object" && Array.isArray((boundaries as { values?: unknown }).values)) {
+    const values = (boundaries as { values: unknown[] }).values;
+    return values.find((item) => item && typeof item === "object" && (item as { active?: unknown }).active !== false) || values[0] || null;
+  }
+  if (Array.isArray(boundaries)) {
+    return boundaries.find((item) => item && typeof item === "object" && (item as { active?: unknown }).active !== false) || boundaries[0] || null;
+  }
+  return null;
 }
 
 function featureFor(
@@ -138,7 +149,7 @@ function featureFor(
         rings: converted.rings,
       },
     },
-    missing: null,
+    missing: converted.areaHa === null && converted.geometry ? null : null,
   };
 }
 
@@ -154,96 +165,93 @@ export async function exportMillFieldsPage(
   if (stored.status === "needs_reconnect") throw new ProviderError("needs_reconnect", 409);
   const orgs = await listMillOrgs(env.DB, millId);
   const orgIds = orgs.map((org) => org.org_id);
+  if (orgIds.length === 0) throw new ProviderError("orgs_unconfirmed", 409);
   const connection = millConnectionAsProviderRow(stored);
-  await decryptSecret(env.TOKEN_ENCRYPTION_KEY, stored.access_token_enc);
-
   const budget: RequestBudget = { remaining: EXPORT_PAGE_BUDGET };
-  let cursor = decodeCursor(cursorRaw) || emptyCursor(orgIds, runtime);
+  const cursor = decodeCursor(cursorRaw) || { orgIndex: 0, pageOffset: 0, fieldSkip: 0 };
+  if (cursor.orgIndex >= orgIds.length) {
+    return { type: "FeatureCollection", features: [], fieldsWithoutBoundary: [], nextCursor: null, millId, organizationIds: orgIds };
+  }
+
   const features: Record<string, unknown>[] = [];
   const fieldsWithoutBoundary: ExportPage["fieldsWithoutBoundary"] = [];
+  let nextCursor: string | null = null;
 
   while (cursor.orgIndex < orgIds.length && budget.remaining > 1) {
     const orgId = orgIds[cursor.orgIndex];
-    if (!cursor.fieldsDone && cursor.fieldUrl && budget.remaining > 1) {
-      const body = await deereGet(env, fetchImpl, runtime, connection, cursor.fieldUrl, budget);
-      const values = Array.isArray(body.values) ? body.values : [];
-      for (const value of values) {
-        if (!value || typeof value !== "object") continue;
-        const field = value as Record<string, unknown>;
-        const id = String(field.id || "").trim();
-        if (!id) continue;
-        cursor.pendingFields[id] = {
-          id,
-          name: String(field.name || id),
-          farm: farmNameFromField(field),
-        };
+    const listUrl = orgScopedUrl(
+      runtime,
+      orgId,
+      `/fields?itemLimit=${PAGE_SIZE}&pageOffset=${cursor.pageOffset}&embed=farms,activeBoundary&recordFilter=AVAILABLE`,
+    );
+    const body = await deereGet(env, fetchImpl, runtime, connection, listUrl, budget);
+    const values = Array.isArray(body.values) ? body.values : [];
+    let index = cursor.fieldSkip;
+    while (index < values.length) {
+      if (budget.remaining <= 1 && index > cursor.fieldSkip) {
+        nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: cursor.pageOffset, fieldSkip: index });
+        return { type: "FeatureCollection", features, fieldsWithoutBoundary, nextCursor, millId, organizationIds: orgIds };
       }
-      cursor.fieldUrl = nextDeerePage(body, runtime.apiHost);
-      if (!cursor.fieldUrl) cursor.fieldsDone = true;
-    }
-
-    if (!cursor.boundariesDone && cursor.boundaryUrl && budget.remaining > 1) {
-      const body = await deereGet(env, fetchImpl, runtime, connection, cursor.boundaryUrl, budget);
-      const values = Array.isArray(body.values) ? body.values : [];
-      for (const value of values) {
-        const fieldId = fieldIdFromBoundary(value);
-        if (!fieldId) continue;
-        const active = (value as { active?: unknown }).active;
-        if (active === false) continue;
-        cursor.pendingBoundaries[fieldId] = value;
-      }
-      cursor.boundaryUrl = nextDeerePage(body, runtime.apiHost);
-      if (!cursor.boundaryUrl) cursor.boundariesDone = true;
-    }
-
-    if (cursor.fieldsDone && cursor.boundariesDone) {
-      for (const field of Object.values(cursor.pendingFields)) {
-        const boundary = cursor.pendingBoundaries[field.id];
-        if (!boundary) {
-          fieldsWithoutBoundary.push({
-            fieldId: field.id,
-            name: field.name,
-            farm: field.farm,
-            orgId,
-            reason: "no_active_boundary",
-          });
-          continue;
-        }
-        const converted = featureFor(field, orgId, boundary);
-        if (converted.feature) features.push(converted.feature);
-        else {
-          fieldsWithoutBoundary.push({
-            fieldId: field.id,
-            name: field.name,
-            farm: field.farm,
-            orgId,
-            reason: converted.missing || "unusable_boundary",
-          });
+      const raw = values[index];
+      index += 1;
+      if (!raw || typeof raw !== "object") continue;
+      const field = raw as Record<string, unknown>;
+      const id = String(field.id || "").trim();
+      if (!id) continue;
+      const item = { id, name: String(field.name || id), farm: farmNameFromField(field) };
+      let boundary = embeddedBoundary(field);
+      if (!boundary && budget.remaining > 1) {
+        try {
+          const listed = await deereGet(
+            env,
+            fetchImpl,
+            runtime,
+            connection,
+            orgScopedUrl(runtime, orgId, `/fields/${encodeURIComponent(id)}/boundaries?recordFilter=active&itemLimit=10`),
+            budget,
+          );
+          const bvalues = Array.isArray(listed.values) ? listed.values : [];
+          boundary = bvalues.find((value) => value && typeof value === "object" && (value as { active?: unknown }).active !== false) || bvalues[0] || null;
+        } catch {
+          boundary = null;
         }
       }
-      cursor.orgIndex += 1;
-      const nextOrg = orgIds[cursor.orgIndex];
-      cursor.pendingFields = {};
-      cursor.pendingBoundaries = {};
-      cursor.fieldsDone = !nextOrg;
-      cursor.boundariesDone = !nextOrg;
-      cursor.fieldUrl = nextOrg
-        ? `${runtime.apiBase}/organizations/${encodeURIComponent(nextOrg)}/fields?itemLimit=100&embed=farms&recordFilter=AVAILABLE`
-        : null;
-      cursor.boundaryUrl = nextOrg
-        ? `${runtime.apiBase}/organizations/${encodeURIComponent(nextOrg)}/boundaries?itemLimit=100&recordFilter=active`
-        : null;
-    } else if (budget.remaining <= 1) {
+      if (!boundary) {
+        fieldsWithoutBoundary.push({ ...item, fieldId: id, orgId, reason: "no_active_boundary" });
+        continue;
+      }
+      const converted = featureFor(item, orgId, boundary);
+      if (converted.feature) features.push(converted.feature);
+      else fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: converted.missing || "unusable_boundary" });
+    }
+
+    const nextPage = nextDeerePage(body, runtime, orgId);
+    if (nextPage || values.length === PAGE_SIZE) {
+      cursor.pageOffset += PAGE_SIZE;
+      cursor.fieldSkip = 0;
+      if (budget.remaining <= 1) {
+        nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: cursor.pageOffset, fieldSkip: 0 });
+        break;
+      }
+      continue;
+    }
+    cursor.orgIndex += 1;
+    cursor.pageOffset = 0;
+    cursor.fieldSkip = 0;
+    if (cursor.orgIndex < orgIds.length && budget.remaining <= 1) {
+      nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: 0, fieldSkip: 0 });
       break;
     }
   }
 
-  const done = cursor.orgIndex >= orgIds.length;
+  if (!nextCursor && cursor.orgIndex < orgIds.length) {
+    nextCursor = encodeCursor(cursor);
+  }
   return {
     type: "FeatureCollection",
     features,
     fieldsWithoutBoundary,
-    nextCursor: done ? null : encodeCursor(cursor),
+    nextCursor,
     millId,
     organizationIds: orgIds,
   };

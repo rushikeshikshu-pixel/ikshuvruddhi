@@ -21,6 +21,22 @@ from ranking import FieldInput, parse_date, rank_fields, spearman
 from satellite import fields_indices
 
 DISCLAIMER = "PLANEJAMENTO APENAS — AINDA NÃO VALIDADO. Sem previsão de ATR, CCS ou açúcar."
+USER_AGENT = "CaneOS-Pilot/1.0 (+https://ikshuintelligence.com)"
+GAP_PT = {
+    "cadastro": "sem cadastro da usina",
+    "idade_cultura": "idade da cultura ausente",
+    "grupo_variedade": "grupo de maturação ausente",
+    "satelite": "sem leitura de satélite",
+    "satelite_nao_consultado": "satélite não consultado",
+    "sem_sinal_para_ranquear": "sem sinal para ranquear",
+    "possivel_colheita": "possível talhão já colhido ou solo exposto",
+}
+
+
+def xlsx_safe(value: object) -> object:
+    if isinstance(value, str) and value[:1] in {"=", "+", "-", "@"}:
+        return "'" + value
+    return value
 
 
 def load_geojson(path: Path) -> list[dict]:
@@ -48,7 +64,7 @@ def fetch_export(worker: str, mill_id: str, secret: str) -> dict:
         params = {"cursor": cursor} if cursor else {}
         response = requests.get(
             f"{worker.rstrip('/')}/connect/staff/mills/{mill_id}/fields",
-            headers={"Authorization": f"Bearer {secret}"},
+            headers={"Authorization": f"Bearer {secret}", "User-Agent": USER_AGENT},
             params=params,
             timeout=60,
         )
@@ -149,10 +165,11 @@ def cmd_rank(args: argparse.Namespace) -> int:
                 "NDRE": item.ndre,
                 "NDMI": item.ndmi,
                 "Tendência NDVI": item.ndvi_trend,
-                "Lacunas de dados": ", ".join(item.gaps),
+                "Lacunas de dados": ", ".join(GAP_PT.get(gap, gap) for gap in item.gaps),
                 "Aviso": DISCLAIMER,
             }
         )
+    records = [{key: xlsx_safe(value) for key, value in row.items()} for row in records]
     frame = pd.DataFrame(records)
     xlsx = out / "ranking_prioridade_colheita.xlsx"
     with pd.ExcelWriter(xlsx, engine="openpyxl") as writer:
@@ -201,10 +218,10 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     atr_by_id = {}
     atr_by_name = {}
     for row in atr_rows:
-        value = row.get("atr") or row.get("ATR") or row.get("atr_kg_t")
-        try:
-            atr = float(value)
-        except (TypeError, ValueError):
+        from matching import parse_decimal
+
+        atr = parse_decimal(row.get("atr") or row.get("ATR") or row.get("atr_kg_t"))
+        if atr is None:
             continue
         if row.get("field_id") or row.get("id"):
             atr_by_id[str(row.get("field_id") or row.get("id")).strip().lower()] = atr
@@ -222,8 +239,13 @@ def cmd_backtest(args: argparse.Namespace) -> int:
         atrs.append(atr)
         # crop age is not in ranking.json; optional column via ranking xlsx is skipped
     # reload ages from ranking json if present
-    rho = spearman(scores, atrs)
-    print(json.dumps({"n": len(atrs), "spearman_ranking": rho, "note": DISCLAIMER}, indent=2))
+    result = {
+        "n": len(atrs),
+        "spearman_ranking": spearman(scores, atrs),
+        "n_age": 0,
+        "spearman_crop_age_baseline": None,
+        "note": DISCLAIMER,
+    }
     if args.ages:
         age_rows = load_register(Path(args.ages))
         age_scores = []
@@ -239,7 +261,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                 continue
             age_scores.append(float(age))
             age_atrs.append(atr)
-        print(json.dumps({"n_age": len(age_atrs), "spearman_crop_age_baseline": spearman(age_scores, age_atrs)}, indent=2))
+        result["n_age"] = len(age_atrs)
+        result["spearman_crop_age_baseline"] = spearman(age_scores, age_atrs)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

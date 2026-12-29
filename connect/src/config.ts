@@ -185,6 +185,7 @@ export function isHandledPath(path: string): boolean {
     path === "/connect/mill/start" ||
     path === "/connect/mill/disconnect" ||
     path === "/connect/mill/manage" ||
+    path === "/connect/mill/orgs" ||
     path.startsWith("/connect/staff/") ||
     path === "/callback" ||
     path.startsWith("/connect/mock/")

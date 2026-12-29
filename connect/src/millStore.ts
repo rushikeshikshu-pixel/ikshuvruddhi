@@ -102,6 +102,10 @@ export async function bindInviteSession(db: D1Database, inviteId: string, sessio
   return Boolean(result.meta.changes);
 }
 
+export async function unbindInviteSession(db: D1Database, inviteId: string): Promise<void> {
+  await db.prepare("UPDATE mill_invites SET started_session_hash = NULL WHERE id = ? AND used_at IS NULL").bind(inviteId).run();
+}
+
 export async function consumeInvite(db: D1Database, inviteId: string, now: number): Promise<boolean> {
   const result = await db
     .prepare("UPDATE mill_invites SET used_at = ? WHERE id = ? AND used_at IS NULL AND expires_at > ?")
@@ -253,6 +257,11 @@ export async function replaceMillOrgs(db: D1Database, millId: string, orgs: { id
       .bind(millId, org.id, org.name)
       .run();
   }
+}
+
+export async function findMillIdByOrg(db: D1Database, orgId: string): Promise<string | null> {
+  const row = await db.prepare("SELECT mill_id FROM mill_orgs WHERE org_id = ?").bind(orgId).first<{ mill_id: string }>();
+  return row?.mill_id || null;
 }
 
 export async function listMillOrgs(db: D1Database, millId: string): Promise<MillOrgRow[]> {

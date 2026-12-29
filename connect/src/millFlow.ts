@@ -11,13 +11,14 @@ import {
   getMill,
   getMillConnection,
   getMillConnectionBySession,
+  findMillIdByOrg,
   listMillOrgs,
   millConnectionAsProviderRow,
   replaceMillOrgs,
   setMillPendingOrgConnection,
   upsertMillConnection,
 } from "./millStore";
-import { findDeereConnectionsUrl, readDeereInventory } from "./providers";
+import { findDeereConnectionsUrl, listDeereOrganizations } from "./providers";
 import { insertOAuthState, loadOrCreateSession, loadSession } from "./store";
 import type { AppEnv, FetchLike, SessionRecord } from "./types";
 
@@ -33,7 +34,7 @@ async function millPage(
   millId: string,
   lang: ReturnType<typeof parseLang>,
   invite: string,
-  extra: { error?: string; manageToken?: string } = {},
+  extra: { error?: string; manageToken?: string; candidates?: { id: string; name: string; taken?: boolean }[] } = {},
 ) {
   const mill = await getMill(env.DB, millId);
   const connection = await getMillConnection(env.DB, millId);
@@ -48,32 +49,20 @@ async function millPage(
     pending: Boolean(connection?.pending_org_connection),
     needsReconnect: connection?.status === "needs_reconnect",
     orgs: orgs.map((org) => ({ id: org.org_id, name: org.org_name })),
+    candidates: extra.candidates,
   });
 }
 
-export async function bindGrantedOrgs(
-  env: AppEnv,
-  fetchImpl: FetchLike,
-  millId: string,
-): Promise<{ pendingUrl: string | null }> {
+export async function grantedOrgCandidates(env: AppEnv, fetchImpl: FetchLike, millId: string) {
   const stored = await getMillConnection(env.DB, millId);
-  if (!stored) return { pendingUrl: null };
-  const inventory = await readDeereInventory(env, fetchImpl, deereRuntime(env), millConnectionAsProviderRow(stored));
-  const pendingNames = new Set(
-    inventory.notes
-      .map((note) => {
-        const match = note.match(/^Organization (.+) still needs Operations Center access\.$/);
-        return match ? match[1] : "";
-      })
-      .filter(Boolean),
-  );
-  const granted = inventory.organizations.filter((org) => !pendingNames.has(org.name));
-  await replaceMillOrgs(
-    env.DB,
-    millId,
-    granted.map((org) => ({ id: org.id, name: org.name })),
-  );
-  return { pendingUrl: inventory.connectionsUrl || null };
+  if (!stored) return [];
+  const orgs = await listDeereOrganizations(env, fetchImpl, deereRuntime(env), millConnectionAsProviderRow(stored));
+  const candidates = [];
+  for (const org of orgs.filter((item) => item.granted)) {
+    const owner = await findMillIdByOrg(env.DB, org.id);
+    candidates.push({ id: org.id, name: org.name, taken: Boolean(owner && owner !== millId) });
+  }
+  return candidates;
 }
 
 export async function handleMillCallback(
@@ -87,6 +76,10 @@ export async function handleMillCallback(
 ): Promise<Response> {
   const mill = await getMill(env.DB, millId);
   if (!mill) return redirectResponse("/connect/mill?error=missing");
+  if (inviteId) {
+    const consumed = await consumeInvite(env.DB, inviteId, now);
+    if (!consumed) return htmlResponse(renderMillMessage("pt", millCopy("pt").title, millCopy("pt").expired), 410);
+  }
   await upsertMillConnection(env.DB, {
     millId,
     provider: "deere",
@@ -99,7 +92,6 @@ export async function handleMillCallback(
     connectingSessionHash: session.idHash,
     now,
   });
-  if (inviteId) await consumeInvite(env.DB, inviteId, now);
   const stored = await getMillConnection(env.DB, millId);
   if (stored) {
     const connectionsUrl = await findDeereConnectionsUrl(env, fetchImpl, deereRuntime(env), millConnectionAsProviderRow(stored));
@@ -108,9 +100,9 @@ export async function handleMillCallback(
       return redirectResponse(connectionsUrl);
     }
   }
-  await bindGrantedOrgs(env, fetchImpl, millId);
+  const candidates = await grantedOrgCandidates(env, fetchImpl, millId);
   logEvent("mill_connected", { mill: millId });
-  return htmlResponse(await millPage(env, millId, "pt", "", {}));
+  return htmlResponse(await millPage(env, millId, "pt", "", { candidates }));
 }
 
 export async function handleMillOrgReturn(
@@ -131,9 +123,9 @@ export async function handleMillOrgReturn(
   } catch {
     logEvent("mill_org_recheck_failed", { mill: pending.mill_id });
   }
-  await bindGrantedOrgs(env, fetchImpl, pending.mill_id);
-  logEvent("mill_org_bound", { mill: pending.mill_id });
-  return htmlResponse(await millPage(env, pending.mill_id, "pt", ""));
+  const candidates = await grantedOrgCandidates(env, fetchImpl, pending.mill_id);
+  logEvent("mill_org_pending_confirm", { mill: pending.mill_id });
+  return htmlResponse(await millPage(env, pending.mill_id, "pt", "", { candidates }));
 }
 
 export async function disconnectMill(
@@ -227,6 +219,29 @@ export async function handleMillRoutes(
     authorize.searchParams.set("code_challenge_method", "S256");
     logEvent("mill_oauth_start", { mill: invite.mill_id });
     return sessionCookieHeader(redirectResponse(authorize.toString()), session.rawId, origin, setCookie);
+  }
+
+  if (path === "/connect/mill/orgs" && request.method === "POST") {
+    if (!csrfOk(request)) return htmlResponse(renderMillMessage(lang, t.title, "Blocked"), 403);
+    const session = await loadSession(env.DB, cookies.caneos_connect_sid, now);
+    if (!session) return htmlResponse(renderMillMessage(lang, t.title, t.expired), 403);
+    const connection = await getMillConnectionBySession(env.DB, session.idHash, deereRuntime(env).environment);
+    if (!connection) return htmlResponse(renderMillMessage(lang, t.title, t.expired), 403);
+    const form = new URLSearchParams(await request.text());
+    const selected = form.getAll("org").map((value) => value.trim()).filter(Boolean);
+    const candidates = await grantedOrgCandidates(env, fetchImpl, connection.mill_id);
+    const allowed = new Map(candidates.filter((org) => !org.taken).map((org) => [org.id, org.name]));
+    const bound = [];
+    for (const orgId of selected) {
+      const name = allowed.get(orgId);
+      if (!name) continue;
+      const owner = await findMillIdByOrg(env.DB, orgId);
+      if (owner && owner !== connection.mill_id) continue;
+      bound.push({ id: orgId, name });
+    }
+    await replaceMillOrgs(env.DB, connection.mill_id, bound);
+    logEvent("mill_orgs_confirmed", { mill: connection.mill_id, count: bound.length });
+    return htmlResponse(await millPage(env, connection.mill_id, parseLang(form.get("lang")), ""));
   }
 
   if (path === "/connect/mill/disconnect" && request.method === "POST") {

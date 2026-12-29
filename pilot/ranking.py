@@ -36,7 +36,7 @@ def parse_date(value: object) -> date | None:
     text = str(value).strip()
     if not text or text.lower() in {"nan", "none", "nat"}:
         return None
-    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%d/%m/%y"):
         try:
             return datetime.strptime(text[:10], fmt).date()
         except ValueError:
@@ -159,6 +159,9 @@ def rank_fields(fields: Iterable[FieldInput], as_of: date) -> list[RankedField]:
             gaps.append("grupo_variedade")
         if sat_raw[i] is None:
             gaps.append("satelite")
+        harvested = row.ndvi is not None and row.ndvi < 0.35
+        if harvested:
+            gaps.append("possivel_colheita")
         components = []
         weights = []
         if age_pct[i] is not None:
@@ -194,8 +197,10 @@ def rank_fields(fields: Iterable[FieldInput], as_of: date) -> list[RankedField]:
             gaps=sorted(set(gaps)),
         )
         ranked.append(item)
-        if score is not None:
+        if score is not None and not harvested:
             scored.append((i, score))
+        elif harvested:
+            ranked[-1].score = score
 
     scored.sort(key=lambda item: item[1], reverse=True)
     n = len(scored)
@@ -211,7 +216,7 @@ def rank_fields(fields: Iterable[FieldInput], as_of: date) -> list[RankedField]:
             ranked[idx].priority = "Baixa"
     for item in ranked:
         if item.rank is None:
-            item.priority = "Sem dados"
+            item.priority = "Sem dados" if "possivel_colheita" not in item.gaps else "Baixa"
     ranked.sort(key=lambda item: (item.rank is None, item.rank or 10**9, item.name))
     return ranked
 

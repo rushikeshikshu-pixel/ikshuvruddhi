@@ -256,6 +256,11 @@ export async function handleRequest(
     }
     if (error) {
       logEvent("oauth_denied", { provider: consumed.provider });
+      if (consumed.flow === "mill" && consumed.inviteId) {
+        const { unbindInviteSession } = await import("./millStore");
+        await unbindInviteSession(env.DB, consumed.inviteId);
+      }
+      if (consumed.flow === "mill" && consumed.returnTo) return redirectResponse(consumed.returnTo);
       return redirectResponse("/connect?error=denied");
     }
     if (!code) return redirectResponse("/connect?error=failed");
@@ -303,6 +308,11 @@ export async function handleRequest(
       return redirectResponse("/connect?notice=connected");
     } catch {
       logEvent("oauth_callback_failed", { provider: consumed.provider });
+      if (consumed.flow === "mill" && consumed.inviteId) {
+        const { unbindInviteSession } = await import("./millStore");
+        await unbindInviteSession(env.DB, consumed.inviteId);
+      }
+      if (consumed.flow === "mill" && consumed.returnTo) return redirectResponse(consumed.returnTo);
       return redirectResponse("/connect?error=failed");
     }
   }

@@ -31,6 +31,8 @@ const COPY = {
     none: "Nenhuma organização vinculada ainda.",
     pending: "A John Deere ainda pede a conexão da organização. Conclua essa etapa para liberar os talhões.",
     reconnect: "A conexão precisa ser renovada. Peça um novo convite à equipe CaneOS.",
+    confirm: "Confirmar organizações desta usina",
+    confirmLead: "Escolha quais organizações autorizadas esta usina compartilha com o CaneOS. Uma organização não pode ficar ligada a duas usinas.",
     lang: "Idioma",
   },
   en: {
@@ -52,6 +54,8 @@ const COPY = {
     none: "No organizations are bound yet.",
     pending: "John Deere still needs the organization connection step. Finish that step to release fields.",
     reconnect: "This connection needs to be renewed. Ask CaneOS staff for a new invite.",
+    confirm: "Confirm organizations for this mill",
+    confirmLead: "Choose which granted organizations this mill shares with CaneOS. One organization cannot be bound to two mills.",
     lang: "Language",
   },
 };
@@ -104,6 +108,7 @@ export function renderMillInvitePage(input: {
   needsReconnect?: boolean;
   orgs?: { id: string; name: string }[];
   manageToken?: string;
+  candidates?: { id: string; name: string; taken?: boolean }[];
 }): string {
   const t = COPY[input.lang];
   const other = input.lang === "pt" ? "en" : "pt";
@@ -125,6 +130,21 @@ export function renderMillInvitePage(input: {
       ${input.needsReconnect ? `<p class="warn">${escapeHtml(t.reconnect)}</p>` : ""}
       <p>${escapeHtml(t.orgs)}</p>
       ${orgs ? `<ul>${orgs}</ul>` : `<p class="muted">${escapeHtml(t.none)}</p>`}
+      ${
+        input.candidates && input.candidates.length
+          ? `<form method="post" action="/connect/mill/orgs">
+               <p>${escapeHtml(t.confirmLead)}</p>
+               ${input.candidates
+                 .map(
+                   (org) =>
+                     `<label><input type="checkbox" name="org" value="${escapeHtml(org.id)}" ${org.taken ? "disabled" : "checked"}> ${escapeHtml(org.name)} <code>${escapeHtml(org.id)}</code></label><br>`,
+                 )
+                 .join("")}
+               <input type="hidden" name="lang" value="${escapeHtml(input.lang)}">
+               <p><button class="btn" type="submit">${escapeHtml(t.confirm)}</button></p>
+             </form>`
+          : ""
+      }
       <p>
         ${
           input.connected || input.manageToken
