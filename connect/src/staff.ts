@@ -161,7 +161,12 @@ export async function handleStaffRequest(
       }
       return jsonResponse(page);
     } catch (error) {
-      if (error instanceof ProviderError) return jsonResponse({ error: error.message }, error.status);
+      if (error instanceof ProviderError) {
+        return jsonResponse(
+          { error: error.message, detail: error.detail || undefined, variant: error.variant || undefined },
+          error.status,
+        );
+      }
       return jsonResponse({ error: "export_failed" }, 502);
     }
   }

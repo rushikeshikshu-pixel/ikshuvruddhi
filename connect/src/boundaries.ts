@@ -46,10 +46,9 @@ export function areaToHectares(area: unknown): number | null {
   if (!Number.isFinite(value)) return null;
   const unit = String(item.unit || "").trim().toLowerCase();
   if (!unit) return null;
-  if (unit === "ha" || unit === "hectare" || unit === "hectares") return value;
-  if (unit === "ac" || unit === "acre" || unit === "acres") return value * 0.40468564224;
-  if (unit === "[acr_us]" || unit === "acr") return value * 0.40468564224;
-  if (unit === "m2" || unit === "sqm" || unit === "m^2") return value / 10000;
+  if (unit === "ha" || unit === "[ha]" || unit === "hectare" || unit === "hectares") return value;
+  if (unit === "ac" || unit === "acre" || unit === "acres" || unit === "[acr_us]" || unit === "acr") return value * 0.40468564224;
+  if (unit === "m2" || unit === "sqm" || unit === "m^2" || unit === "[m2]") return value / 10000;
   return null;
 }
 

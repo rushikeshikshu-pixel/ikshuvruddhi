@@ -1146,9 +1146,13 @@ var init_providers = __esm({
     OAUTH_SUFFIXES = ["/token", "/revoke", "/oauth/token", "/oauth/revoke", "/v1/token", "/v1/revoke"];
     ProviderError = class extends Error {
       status;
-      constructor(message, status = 502) {
+      detail;
+      variant;
+      constructor(message, status = 502, detail = "", variant = "") {
         super(message);
         this.status = status;
+        this.detail = detail;
+        this.variant = variant;
       }
     };
   }
@@ -1549,10 +1553,9 @@ function areaToHectares(area) {
   if (!Number.isFinite(value)) return null;
   const unit = String(item.unit || "").trim().toLowerCase();
   if (!unit) return null;
-  if (unit === "ha" || unit === "hectare" || unit === "hectares") return value;
-  if (unit === "ac" || unit === "acre" || unit === "acres") return value * 0.40468564224;
-  if (unit === "[acr_us]" || unit === "acr") return value * 0.40468564224;
-  if (unit === "m2" || unit === "sqm" || unit === "m^2") return value / 1e4;
+  if (unit === "ha" || unit === "[ha]" || unit === "hectare" || unit === "hectares") return value;
+  if (unit === "ac" || unit === "acre" || unit === "acres" || unit === "[acr_us]" || unit === "acr") return value * 0.40468564224;
+  if (unit === "m2" || unit === "sqm" || unit === "m^2" || unit === "[m2]") return value / 1e4;
   return null;
 }
 function convertDeereBoundary(boundary) {
@@ -1617,7 +1620,9 @@ function farmNameFromField(field) {
 // src/exportFields.ts
 init_millStore();
 init_providers();
-var PAGE_SIZE = 50;
+init_http();
+var PAGE_SIZE = 100;
+var FIELD_VARIANTS = ["embed_active", "paged", "plain"];
 function encodeCursor(cursor) {
   const json = JSON.stringify(cursor);
   const bytes = new TextEncoder().encode(json);
@@ -1634,87 +1639,136 @@ function decodeCursor(raw) {
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
     const parsed = JSON.parse(new TextDecoder().decode(bytes));
     if (!parsed || typeof parsed !== "object") return null;
+    const variant = FIELD_VARIANTS.includes(parsed.variant) ? parsed.variant : "";
     return {
       orgIndex: Math.max(0, Number(parsed.orgIndex) || 0),
       pageOffset: Math.max(0, Number(parsed.pageOffset) || 0),
-      fieldSkip: Math.max(0, Number(parsed.fieldSkip) || 0)
+      fieldSkip: Math.max(0, Number(parsed.fieldSkip) || 0),
+      variant,
+      nextUrl: typeof parsed.nextUrl === "string" ? parsed.nextUrl : ""
     };
   } catch {
     return null;
   }
 }
+function emptyCursor() {
+  return { orgIndex: 0, pageOffset: 0, fieldSkip: 0, variant: "", nextUrl: "" };
+}
 function orgScopedUrl(runtime, orgId, pathAndQuery) {
   const url = new URL(`${runtime.apiBase}/organizations/${encodeURIComponent(orgId)}${pathAndQuery}`);
   if (url.hostname !== runtime.apiHost) throw new ProviderError("blocked_host", 400);
-  const prefix = `/platform/organizations/${encodeURIComponent(orgId)}/`;
-  const mockPrefix = `/organizations/${encodeURIComponent(orgId)}/`;
-  if (!url.pathname.includes(prefix) && !url.pathname.includes(mockPrefix) && !url.pathname.endsWith(`/organizations/${encodeURIComponent(orgId)}/fields`) && !url.pathname.includes(`/organizations/${orgId}/`)) {
+  if (!url.pathname.includes(`/organizations/${encodeURIComponent(orgId)}/`) && !url.pathname.includes(`/organizations/${orgId}/`)) {
     throw new ProviderError("cursor_org_mismatch", 400);
   }
   return url.toString();
+}
+function orgPathOk(uri, runtime, orgId) {
+  try {
+    const parsed = new URL(uri);
+    if (parsed.hostname !== runtime.apiHost) return false;
+    return parsed.pathname.includes(`/organizations/${encodeURIComponent(orgId)}/`) || parsed.pathname.includes(`/organizations/${orgId}/`);
+  } catch {
+    return false;
+  }
 }
 function nextDeerePage2(body, runtime, orgId) {
   const links = Array.isArray(body.links) ? body.links : [];
   for (const link of links) {
     if (link && typeof link === "object" && link.rel === "nextPage") {
       const uri = String(link.uri || "");
-      try {
-        const parsed = new URL(uri);
-        if (parsed.hostname !== runtime.apiHost) return null;
-        if (!parsed.pathname.includes(`/organizations/${encodeURIComponent(orgId)}/`) && !parsed.pathname.includes(`/organizations/${orgId}/`)) {
-          return null;
-        }
-        return parsed.toString();
-      } catch {
-        return null;
-      }
+      if (orgPathOk(uri, runtime, orgId)) return uri;
     }
   }
   return null;
 }
-async function deereGet(env, fetchImpl, runtime, connection, url, budget) {
+function sanitizeDetail(status, body) {
+  const clipped = body.replace(/\s+/g, " ").trim().slice(0, 180);
+  const redacted = clipped.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [redacted]").replace(/access_token[=:][^&\s"]+/gi, "access_token=[redacted]").replace(/refresh_token[=:][^&\s"]+/gi, "refresh_token=[redacted]");
+  return `${status}:${redacted || "empty"}`;
+}
+async function readErrorBody(response) {
+  try {
+    return await response.text();
+  } catch {
+    return "";
+  }
+}
+async function deereGet(env, fetchImpl, runtime, connection, url, budget, variant) {
   const parsed = new URL(url, runtime.apiBase);
   if (parsed.hostname !== runtime.apiHost) throw new ProviderError("blocked_host", 400);
   let access = await getValidAccessToken(env, fetchImpl, runtime, connection, Date.now());
   if (budget.remaining <= 0) throw new ProviderError("subrequest_budget", 503);
   budget.remaining -= 1;
-  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), {
-    headers: {
-      Authorization: `Bearer ${access}`,
-      Accept: "application/vnd.deere.axiom.v3+json",
-      "Accept-UOM-System": "METRIC"
-    }
-  });
+  const headers = {
+    Authorization: `Bearer ${access}`,
+    Accept: "application/vnd.deere.axiom.v3+json"
+  };
+  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers });
   if (response.status === 401) {
     access = await refreshConnection(env, fetchImpl, runtime, connection, Date.now(), true);
     if (budget.remaining <= 0) throw new ProviderError("subrequest_budget", 503);
     budget.remaining -= 1;
     response = await providerFetch(fetchImpl, "GET", parsed.toString(), {
-      headers: {
-        Authorization: `Bearer ${access}`,
-        Accept: "application/vnd.deere.axiom.v3+json",
-        "Accept-UOM-System": "METRIC"
-      }
+      headers: { Authorization: `Bearer ${access}`, Accept: "application/vnd.deere.axiom.v3+json" }
     });
   }
-  if (!response.ok) throw new ProviderError("provider_read_failed", response.status);
-  return await response.json();
+  if (!response.ok) {
+    const detail = sanitizeDetail(response.status, await readErrorBody(response));
+    logEvent("deere_export_read_failed", { status: response.status, variant, detail });
+    return { ok: false, status: response.status, detail };
+  }
+  return { ok: true, body: await response.json() };
+}
+function fieldsListUrl(runtime, orgId, cursor, variant) {
+  if (variant === "plain" && cursor.nextUrl && orgPathOk(cursor.nextUrl, runtime, orgId)) return cursor.nextUrl;
+  if (variant === "embed_active") {
+    return orgScopedUrl(runtime, orgId, `/fields?itemLimit=${PAGE_SIZE}&pageOffset=${cursor.pageOffset}&embed=activeBoundary`);
+  }
+  if (variant === "paged" || cursor.pageOffset > 0) {
+    return orgScopedUrl(runtime, orgId, `/fields?itemLimit=${PAGE_SIZE}&pageOffset=${cursor.pageOffset}`);
+  }
+  return orgScopedUrl(runtime, orgId, `/fields?itemLimit=${PAGE_SIZE}`);
+}
+async function fetchFieldsPage(env, fetchImpl, runtime, connection, orgId, cursor, budget) {
+  const order = cursor.variant ? [cursor.variant] : [...FIELD_VARIANTS];
+  let lastDetail = "";
+  let lastStatus = 400;
+  for (const variant of order) {
+    const url = fieldsListUrl(runtime, orgId, cursor, variant);
+    const result = await deereGet(env, fetchImpl, runtime, connection, url, budget, variant);
+    if (result.ok) {
+      logEvent("deere_export_fields_variant", { variant, pageOffset: cursor.pageOffset });
+      return { body: result.body, variant };
+    }
+    lastDetail = result.detail;
+    lastStatus = result.status;
+    if (result.status !== 400 || cursor.variant) break;
+  }
+  throw new ProviderError("provider_read_failed", lastStatus === 400 ? 400 : lastStatus, lastDetail, cursor.variant || "plain");
+}
+function linkRels(field) {
+  const rels = /* @__PURE__ */ new Set();
+  const links = Array.isArray(field.links) ? field.links : [];
+  for (const link of links) {
+    if (link && typeof link === "object" && link.rel) rels.add(String(link.rel));
+  }
+  return rels;
 }
 function embeddedBoundary(field) {
-  if (field.activeBoundary && typeof field.activeBoundary === "object") return field.activeBoundary;
-  const boundaries = field.boundaries;
-  if (boundaries && typeof boundaries === "object" && Array.isArray(boundaries.values)) {
-    const values = boundaries.values;
-    return values.find((item) => item && typeof item === "object" && item.active !== false) || values[0] || null;
+  if (Object.prototype.hasOwnProperty.call(field, "activeBoundary")) {
+    return { present: true, value: field.activeBoundary };
   }
-  if (Array.isArray(boundaries)) {
-    return boundaries.find((item) => item && typeof item === "object" && item.active !== false) || boundaries[0] || null;
+  return { present: false, value: null };
+}
+function activeBoundaryFromList(values) {
+  for (const value of values) {
+    if (value && typeof value === "object" && value.active === true) return value;
   }
   return null;
 }
 function featureFor(field, orgId, boundary) {
   const converted = convertDeereBoundary(boundary);
-  if (!converted.geometry) return { feature: null, missing: converted.notes[0] || "no_boundary" };
+  if (!converted.geometry) return { feature: null, missing: converted.notes[0] || "unusable_boundary" };
   return {
     feature: {
       type: "Feature",
@@ -1729,7 +1783,7 @@ function featureFor(field, orgId, boundary) {
         rings: converted.rings
       }
     },
-    missing: converted.areaHa === null && converted.geometry ? null : null
+    missing: null
   };
 }
 async function exportMillFieldsPage(env, fetchImpl, runtime, millId, cursorRaw) {
@@ -1741,28 +1795,30 @@ async function exportMillFieldsPage(env, fetchImpl, runtime, millId, cursorRaw) 
   if (orgIds.length === 0) throw new ProviderError("orgs_unconfirmed", 409);
   const connection = millConnectionAsProviderRow(stored);
   const budget = { remaining: EXPORT_PAGE_BUDGET };
-  const cursor = decodeCursor(cursorRaw) || { orgIndex: 0, pageOffset: 0, fieldSkip: 0 };
+  const cursor = decodeCursor(cursorRaw) || emptyCursor();
   if (cursor.orgIndex >= orgIds.length) {
-    return { type: "FeatureCollection", features: [], fieldsWithoutBoundary: [], nextCursor: null, millId, organizationIds: orgIds };
+    return {
+      type: "FeatureCollection",
+      features: [],
+      fieldsWithoutBoundary: [],
+      nextCursor: null,
+      millId,
+      organizationIds: orgIds,
+      fieldsVariant: cursor.variant || ""
+    };
   }
   const features = [];
   const fieldsWithoutBoundary = [];
   let nextCursor = null;
+  let fieldsVariant = cursor.variant || "";
   while (cursor.orgIndex < orgIds.length && budget.remaining > 1) {
     const orgId = orgIds[cursor.orgIndex];
-    const listUrl = orgScopedUrl(
-      runtime,
-      orgId,
-      `/fields?itemLimit=${PAGE_SIZE}&pageOffset=${cursor.pageOffset}&embed=farms,activeBoundary&recordFilter=AVAILABLE`
-    );
-    const body = await deereGet(env, fetchImpl, runtime, connection, listUrl, budget);
-    const values = Array.isArray(body.values) ? body.values : [];
+    const listed = await fetchFieldsPage(env, fetchImpl, runtime, connection, orgId, cursor, budget);
+    cursor.variant = listed.variant;
+    fieldsVariant = listed.variant;
+    const values = Array.isArray(listed.body.values) ? listed.body.values : [];
     let index = cursor.fieldSkip;
     while (index < values.length) {
-      if (budget.remaining <= 1 && index > cursor.fieldSkip) {
-        nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: cursor.pageOffset, fieldSkip: index });
-        return { type: "FeatureCollection", features, fieldsWithoutBoundary, nextCursor, millId, organizationIds: orgIds };
-      }
       const raw = values[index];
       index += 1;
       if (!raw || typeof raw !== "object") continue;
@@ -1770,37 +1826,62 @@ async function exportMillFieldsPage(env, fetchImpl, runtime, millId, cursorRaw) 
       const id = String(field.id || "").trim();
       if (!id) continue;
       const item = { id, name: String(field.name || id), farm: farmNameFromField(field) };
-      let boundary = embeddedBoundary(field);
-      if (!boundary && budget.remaining > 1) {
-        try {
-          const listed = await deereGet(
-            env,
-            fetchImpl,
-            runtime,
-            connection,
-            orgScopedUrl(runtime, orgId, `/fields/${encodeURIComponent(id)}/boundaries?recordFilter=active&itemLimit=10`),
-            budget
-          );
-          const bvalues = Array.isArray(listed.values) ? listed.values : [];
-          boundary = bvalues.find((value) => value && typeof value === "object" && value.active !== false) || bvalues[0] || null;
-        } catch {
-          boundary = null;
-        }
+      const embedded = embeddedBoundary(field);
+      const rels = linkRels(field);
+      let boundary = null;
+      const needsFetch = !(embedded.present && embedded.value && typeof embedded.value === "object") && !(listed.variant === "embed_active" && embedded.present && !embedded.value) && !(listed.variant === "embed_active" && !rels.has("boundaries") && !rels.has("activeBoundary") && !embedded.present);
+      if (needsFetch && budget.remaining <= 1) {
+        nextCursor = encodeCursor({ ...cursor, fieldSkip: index - 1 });
+        return {
+          type: "FeatureCollection",
+          features,
+          fieldsWithoutBoundary,
+          nextCursor,
+          millId,
+          organizationIds: orgIds,
+          fieldsVariant
+        };
       }
-      if (!boundary) {
-        fieldsWithoutBoundary.push({ ...item, fieldId: id, orgId, reason: "no_active_boundary" });
+      if (embedded.present && embedded.value && typeof embedded.value === "object") {
+        boundary = embedded.value;
+      } else if (listed.variant === "embed_active" && embedded.present && !embedded.value) {
+        fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: "no_active_boundary" });
         continue;
+      } else if (listed.variant === "embed_active" && !rels.has("boundaries") && !rels.has("activeBoundary") && !embedded.present) {
+        fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: "no_active_boundary" });
+        continue;
+      } else {
+        const result = await deereGet(
+          env,
+          fetchImpl,
+          runtime,
+          connection,
+          orgScopedUrl(runtime, orgId, `/fields/${encodeURIComponent(id)}/boundaries`),
+          budget,
+          "field_boundaries"
+        );
+        if (!result.ok) {
+          fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: "boundary_read_failed" });
+          continue;
+        }
+        const bvalues = Array.isArray(result.body.values) ? result.body.values : [];
+        boundary = activeBoundaryFromList(bvalues);
+        if (!boundary) {
+          fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: "no_active_boundary" });
+          continue;
+        }
       }
       const converted = featureFor(item, orgId, boundary);
       if (converted.feature) features.push(converted.feature);
       else fieldsWithoutBoundary.push({ fieldId: id, name: item.name, farm: item.farm, orgId, reason: converted.missing || "unusable_boundary" });
     }
-    const nextPage = nextDeerePage2(body, runtime, orgId);
+    const nextPage = nextDeerePage2(listed.body, runtime, orgId);
     if (nextPage || values.length === PAGE_SIZE) {
       cursor.pageOffset += PAGE_SIZE;
       cursor.fieldSkip = 0;
+      cursor.nextUrl = listed.variant === "plain" && nextPage ? nextPage : "";
       if (budget.remaining <= 1) {
-        nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: cursor.pageOffset, fieldSkip: 0 });
+        nextCursor = encodeCursor(cursor);
         break;
       }
       continue;
@@ -1808,21 +1889,21 @@ async function exportMillFieldsPage(env, fetchImpl, runtime, millId, cursorRaw) 
     cursor.orgIndex += 1;
     cursor.pageOffset = 0;
     cursor.fieldSkip = 0;
+    cursor.nextUrl = "";
     if (cursor.orgIndex < orgIds.length && budget.remaining <= 1) {
-      nextCursor = encodeCursor({ orgIndex: cursor.orgIndex, pageOffset: 0, fieldSkip: 0 });
+      nextCursor = encodeCursor(cursor);
       break;
     }
   }
-  if (!nextCursor && cursor.orgIndex < orgIds.length) {
-    nextCursor = encodeCursor(cursor);
-  }
+  if (!nextCursor && cursor.orgIndex < orgIds.length) nextCursor = encodeCursor(cursor);
   return {
     type: "FeatureCollection",
     features,
     fieldsWithoutBoundary,
     nextCursor,
     millId,
-    organizationIds: orgIds
+    organizationIds: orgIds,
+    fieldsVariant
   };
 }
 
@@ -1954,7 +2035,12 @@ async function handleStaffRequest(request, env, fetchImpl, path, now) {
       }
       return jsonResponse(page);
     } catch (error) {
-      if (error instanceof ProviderError) return jsonResponse({ error: error.message }, error.status);
+      if (error instanceof ProviderError) {
+        return jsonResponse(
+          { error: error.message, detail: error.detail || void 0, variant: error.variant || void 0 },
+          error.status
+        );
+      }
       return jsonResponse({ error: "export_failed" }, 502);
     }
   }
@@ -2044,11 +2130,47 @@ async function handleMockProvider(request) {
     });
   }
   if (path.includes("/platform/organizations") && path.includes("/fields/") && path.endsWith("/boundaries")) {
+    if ([...url.searchParams.keys()].length) return jsonResponse({ code: "bad_query", message: "unexpected boundary query" }, 400);
+    if (path.includes("/fields/f1/")) {
+      return jsonResponse({
+        total: 1,
+        values: [
+          {
+            id: "b1",
+            active: true,
+            area: { valueAsDouble: 12.5, unit: "ha" },
+            multipolygons: [
+              {
+                rings: [
+                  {
+                    type: "exterior",
+                    passable: false,
+                    points: [
+                      { lat: -21.321, lon: -48.065 },
+                      { lat: -21.321, lon: -48.064 },
+                      { lat: -21.322, lon: -48.064 },
+                      { lat: -21.322, lon: -48.065 },
+                      { lat: -21.321, lon: -48.065 }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ],
+        links: []
+      });
+    }
     return jsonResponse({ total: 0, values: [], links: [] });
   }
   if (path.includes("/platform/organizations") && path.endsWith("/fields")) {
+    if (request.headers.get("Accept-UOM-System")) return jsonResponse({ code: "bad_uom" }, 400);
+    for (const key of url.searchParams.keys()) {
+      if (!["itemLimit", "pageOffset", "embed"].includes(key)) return jsonResponse({ code: "bad_query", message: key }, 400);
+    }
     const embed = url.searchParams.get("embed") || "";
-    const northBoundary = embed.includes("activeBoundary") ? {
+    if (embed && embed !== "activeBoundary") return jsonResponse({ code: "bad_embed" }, 400);
+    const northBoundary = embed === "activeBoundary" ? {
       id: "b1",
       active: true,
       area: { valueAsDouble: 12.5, unit: "ha" },
@@ -2074,7 +2196,12 @@ async function handleMockProvider(request) {
       total: 2,
       values: [
         { id: "f1", name: "North field", farms: { farms: [{ id: "farm1", name: "Fazenda Norte" }] }, activeBoundary: northBoundary },
-        { id: "f2", name: "Talh\xE3o S\xE3o Jo\xE3o", farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] } }
+        {
+          id: "f2",
+          name: "Talh\xE3o S\xE3o Jo\xE3o",
+          farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] },
+          links: [{ rel: "boundaries", uri: "https://partnerapi.deere.com/platform/organizations/11/fields/f2/boundaries" }]
+        }
       ],
       links: []
     });

@@ -81,12 +81,48 @@ export async function handleMockProvider(request: Request): Promise<Response> {
   }
 
   if (path.includes("/platform/organizations") && path.includes("/fields/") && path.endsWith("/boundaries")) {
+    if ([...url.searchParams.keys()].length) return jsonResponse({ code: "bad_query", message: "unexpected boundary query" }, 400);
+    if (path.includes("/fields/f1/")) {
+      return jsonResponse({
+        total: 1,
+        values: [
+          {
+            id: "b1",
+            active: true,
+            area: { valueAsDouble: 12.5, unit: "ha" },
+            multipolygons: [
+              {
+                rings: [
+                  {
+                    type: "exterior",
+                    passable: false,
+                    points: [
+                      { lat: -21.321, lon: -48.065 },
+                      { lat: -21.321, lon: -48.064 },
+                      { lat: -21.322, lon: -48.064 },
+                      { lat: -21.322, lon: -48.065 },
+                      { lat: -21.321, lon: -48.065 },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+        links: [],
+      });
+    }
     return jsonResponse({ total: 0, values: [], links: [] });
   }
 
   if (path.includes("/platform/organizations") && path.endsWith("/fields")) {
+    if (request.headers.get("Accept-UOM-System")) return jsonResponse({ code: "bad_uom" }, 400);
+    for (const key of url.searchParams.keys()) {
+      if (!["itemLimit", "pageOffset", "embed"].includes(key)) return jsonResponse({ code: "bad_query", message: key }, 400);
+    }
     const embed = url.searchParams.get("embed") || "";
-    const northBoundary = embed.includes("activeBoundary")
+    if (embed && embed !== "activeBoundary") return jsonResponse({ code: "bad_embed" }, 400);
+    const northBoundary = embed === "activeBoundary"
       ? {
           id: "b1",
           active: true,
@@ -114,7 +150,12 @@ export async function handleMockProvider(request: Request): Promise<Response> {
       total: 2,
       values: [
         { id: "f1", name: "North field", farms: { farms: [{ id: "farm1", name: "Fazenda Norte" }] }, activeBoundary: northBoundary },
-        { id: "f2", name: "Talhão São João", farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] } },
+        {
+          id: "f2",
+          name: "Talhão São João",
+          farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] },
+          links: [{ rel: "boundaries", uri: "https://partnerapi.deere.com/platform/organizations/11/fields/f2/boundaries" }],
+        },
       ],
       links: [],
     });

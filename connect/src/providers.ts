@@ -25,9 +25,13 @@ const OAUTH_SUFFIXES = ["/token", "/revoke", "/oauth/token", "/oauth/revoke", "/
 
 export class ProviderError extends Error {
   status: number;
-  constructor(message: string, status = 502) {
+  detail: string;
+  variant: string;
+  constructor(message: string, status = 502, detail = "", variant = "") {
     super(message);
     this.status = status;
+    this.detail = detail;
+    this.variant = variant;
   }
 }
 

@@ -54,12 +54,16 @@ async function createMill(appEnv: AppEnv, name = "Usina Exemplo") {
   return response.json() as Promise<{ mill: { id: string }; inviteUrl: string }>;
 }
 
-function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: number; fieldPages?: number } = {}) {
+function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: number; fieldPages?: number; rejectUnknown?: boolean; rejectEmbed?: boolean; boundaryStatus?: number } = {}) {
   const orgs = options.orgs || [
     { id: "11", name: "Mill Org", links: [{ rel: "manage_connections", uri: "https://connections.deere.com/x" }] },
   ];
   let refreshCount = 0;
   const fetchMock = mockFetch(async (url, init) => {
+    const headers = new Headers(init?.headers);
+    if (options.rejectUnknown !== false && headers.get("Accept-UOM-System")) {
+      return new Response(JSON.stringify({ code: "bad_uom", message: "Accept-UOM-System rejected" }), { status: 400 });
+    }
     if (url.includes("/token")) {
       const body = String(init?.body || "");
       if (body.includes("grant_type=refresh_token")) {
@@ -74,12 +78,30 @@ function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: 
       return Response.json({ total: orgs.length, values: orgs, links: [] });
     }
     if (url.includes("/fields/") && url.includes("/boundaries")) {
+      const parsed = new URL(url);
+      if (options.rejectUnknown !== false && [...parsed.searchParams.keys()].length) {
+        return new Response(JSON.stringify({ code: "bad_query", message: "unexpected boundary query" }), { status: 400 });
+      }
+      if (options.boundaryStatus) {
+        return new Response(JSON.stringify({ code: "boundary_down", message: "boundary read failed" }), { status: options.boundaryStatus });
+      }
       return Response.json({ total: 0, values: [], links: [] });
     }
     if (url.includes("/fields")) {
       const pages = options.fieldPages || 1;
       const parsed = new URL(url);
-      const pageSize = Number(parsed.searchParams.get("itemLimit") || "50");
+      if (options.rejectUnknown !== false) {
+        for (const key of parsed.searchParams.keys()) {
+          if (!["itemLimit", "pageOffset", "embed"].includes(key)) {
+            return new Response(JSON.stringify({ code: "bad_query", message: `unexpected ${key}` }), { status: 400 });
+          }
+        }
+        const embed = parsed.searchParams.get("embed");
+        if (embed && (options.rejectEmbed || embed !== "activeBoundary")) {
+          return new Response(JSON.stringify({ code: "bad_embed", message: "embed rejected" }), { status: 400 });
+        }
+      }
+      const pageSize = Number(parsed.searchParams.get("itemLimit") || "10");
       const pageOffset = Number(parsed.searchParams.get("pageOffset") || "0");
       const page = Math.floor(pageOffset / pageSize);
       const unicode = "Talhão São João";
@@ -112,7 +134,12 @@ function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: 
                 ],
               },
             },
-            { id: "f2", name: "Field 2", farms: { farms: [{ name: "Fazenda" }] } },
+            {
+              id: "f2",
+              name: "Field 2",
+              farms: { farms: [{ name: "Fazenda" }] },
+              links: [{ rel: "boundaries", uri: "https://partnerapi.deere.com/platform/organizations/11/fields/f2/boundaries" }],
+            },
           ],
           links: [],
         });
@@ -125,6 +152,7 @@ function deereMock(options: { orgs?: Record<string, unknown>[]; refreshStatus?: 
           id: `f${n}`,
           name: n === 1 ? unicode : `Field ${n}`,
           farms: { farms: [{ name: "Fazenda" }] },
+          links: [{ rel: "boundaries", uri: `https://partnerapi.deere.com/platform/organizations/11/fields/f${n}/boundaries` }],
           activeBoundary:
             n === 1
               ? {
@@ -500,6 +528,55 @@ describe("boundary conversion and pagination", () => {
     expect(converted.rings[1]).toEqual({ type: "interior", passable: true, pointCount: 4 });
     expect(converted.areaHa).toBe(8.2);
     expect(convertDeereBoundary({ area: { valueAsDouble: 8.2, unit: "furlong" }, multipolygons: [] }).areaHa).toBeNull();
+    expect(convertDeereBoundary({ area: { valueAsDouble: 10, unit: "acre" }, multipolygons: [] }).areaHa).toBeCloseTo(4.0468564224);
+  });
+
+  it("falls back when Deere rejects optional field params and remembers the variant", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const created = await createMill(appEnv);
+    const { fetchMock } = deereMock({ fieldPages: 250, rejectUnknown: true });
+    await connectMill(appEnv, created.inviteUrl, fetchMock);
+    const first = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields`, { headers: staffHeaders() }),
+      appEnv,
+      fetchMock,
+    );
+    expect(first.status).toBe(200);
+    const page = (await first.json()) as { nextCursor: string | null; fieldsVariant: string; fieldsWithoutBoundary: { reason: string }[] };
+    expect(page.fieldsVariant).toBe("embed_active");
+    expect(page.fieldsWithoutBoundary.every((row) => row.reason !== "boundary_read_failed")).toBe(true);
+
+    const fallbackEnv = env();
+    const fallbackMill = await createMill(fallbackEnv, "Usina Fallback");
+    const fallback = deereMock({ rejectUnknown: true, rejectEmbed: true });
+    await connectMill(fallbackEnv, fallbackMill.inviteUrl, fallback.fetchMock);
+    const second = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/staff/mills/${fallbackMill.mill.id}/fields`, { headers: staffHeaders() }),
+      fallbackEnv,
+      fallback.fetchMock,
+    );
+    expect(second.status).toBe(200);
+    const fallbackPage = (await second.json()) as { fieldsVariant: string; features: unknown[]; fieldsWithoutBoundary: { reason: string }[] };
+    expect(fallbackPage.fieldsVariant).toBe("paged");
+    expect(fallbackPage.features.length + fallbackPage.fieldsWithoutBoundary.length).toBe(2);
+  });
+
+  it("reports a failed boundary read separately from a missing boundary", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const created = await createMill(appEnv);
+    const { fetchMock } = deereMock({ rejectUnknown: true, boundaryStatus: 500 });
+    await connectMill(appEnv, created.inviteUrl, fetchMock);
+    const exported = await handleRequest(
+      new Request(`https://ikshuintelligence.com/connect/staff/mills/${created.mill.id}/fields`, { headers: staffHeaders() }),
+      appEnv,
+      fetchMock,
+    );
+    expect(exported.status).toBe(200);
+    const page = (await exported.json()) as { fieldsWithoutBoundary: { fieldId: string; reason: string }[] };
+    expect(page.fieldsWithoutBoundary.some((row) => row.fieldId === "f2" && row.reason === "boundary_read_failed")).toBe(true);
+    expect(page.fieldsWithoutBoundary.some((row) => row.reason === "no_active_boundary")).toBe(false);
   });
 
   it("paginates a few thousand fields with a small cursor and Unicode names", async () => {
