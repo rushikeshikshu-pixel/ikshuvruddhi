@@ -37,4 +37,5 @@ interface Env {
   CNH_CLIENT_SECRET: string;
   CNH_SUBSCRIPTION_KEY: string;
   MOCK_PROVIDERS?: string;
+  STAFF_API_SECRET?: string;
 }

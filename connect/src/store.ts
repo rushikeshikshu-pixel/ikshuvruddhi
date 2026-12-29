@@ -47,14 +47,17 @@ export async function insertOAuthState(
     codeVerifierEnc: string;
     returnTo: string | null;
     now: number;
+    millId?: string | null;
+    inviteId?: string | null;
+    flow?: string | null;
   },
 ): Promise<void> {
   const stateHash = await sha256Hex(input.state);
   await db
     .prepare(
       `INSERT INTO oauth_states
-        (state_hash, session_id_hash, provider, environment, code_verifier_enc, return_to, created_at, expires_at, consumed_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        (state_hash, session_id_hash, provider, environment, code_verifier_enc, return_to, created_at, expires_at, consumed_at, mill_id, invite_id, flow)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
     )
     .bind(
       stateHash,
@@ -65,6 +68,9 @@ export async function insertOAuthState(
       input.returnTo,
       input.now,
       input.now + STATE_TTL_MS,
+      input.millId || null,
+      input.inviteId || null,
+      input.flow || null,
     )
     .run();
 }
@@ -74,6 +80,9 @@ export interface ConsumedState {
   environment: string;
   codeVerifierEnc: string;
   returnTo: string | null;
+  millId: string | null;
+  inviteId: string | null;
+  flow: string | null;
 }
 
 export async function consumeOAuthState(
@@ -85,7 +94,7 @@ export async function consumeOAuthState(
   const stateHash = await sha256Hex(state);
   const row = await db
     .prepare(
-      `SELECT provider, environment, code_verifier_enc, return_to, session_id_hash, expires_at, consumed_at
+      `SELECT provider, environment, code_verifier_enc, return_to, session_id_hash, expires_at, consumed_at, mill_id, invite_id, flow
        FROM oauth_states WHERE state_hash = ?`,
     )
     .bind(stateHash)
@@ -97,6 +106,9 @@ export async function consumeOAuthState(
       session_id_hash: string;
       expires_at: number;
       consumed_at: number | null;
+      mill_id: string | null;
+      invite_id: string | null;
+      flow: string | null;
     }>();
   if (!row) return null;
   if (row.consumed_at) return null;
@@ -112,6 +124,9 @@ export async function consumeOAuthState(
     environment: row.environment,
     codeVerifierEnc: row.code_verifier_enc,
     returnTo: row.return_to,
+    millId: row.mill_id || null,
+    inviteId: row.invite_id || null,
+    flow: row.flow || null,
   };
 }
 

@@ -1,6 +1,14 @@
 import { MAX_PAGES, MAX_SUBREQUESTS, REFRESH_LOCK_MS, REFRESH_SKEW_MS, type ProviderRuntime } from "./config";
 import { decryptSecret, encryptSecret, randomToken } from "./crypto";
 import { logEvent } from "./http";
+import {
+  acquireMillRefreshLock,
+  getMillConnectionById,
+  markMillNeedsReconnect,
+  millConnectionAsProviderRow,
+  releaseMillRefreshLock,
+  updateMillTokens,
+} from "./millStore";
 import { acquireRefreshLock, getConnection, releaseRefreshLock, updateTokens } from "./store";
 import type {
   AppEnv,
@@ -17,9 +25,13 @@ const OAUTH_SUFFIXES = ["/token", "/revoke", "/oauth/token", "/oauth/revoke", "/
 
 export class ProviderError extends Error {
   status: number;
-  constructor(message: string, status = 502) {
+  detail: string;
+  variant: string;
+  constructor(message: string, status = 502, detail = "", variant = "") {
     super(message);
     this.status = status;
+    this.detail = detail;
+    this.variant = variant;
   }
 }
 
@@ -105,7 +117,8 @@ async function refreshTokens(
   });
   if (!response.ok) {
     logEvent("token_refresh_failed", { provider: runtime.id, status: response.status });
-    throw new ProviderError("token_refresh_failed", 401);
+    const rejected = response.status === 400 || response.status === 401 || response.status === 403;
+    throw new ProviderError("token_refresh_failed", rejected ? 401 : 502);
   }
   const json = (await response.json()) as Record<string, unknown>;
   const accessToken = String(json.access_token || "");
@@ -153,6 +166,14 @@ export async function getValidAccessToken(
   return refreshConnection(env, fetchImpl, runtime, connection, now, false);
 }
 
+async function loadLatestConnection(env: AppEnv, connection: ConnectionRow): Promise<ConnectionRow | null> {
+  if (connection.mill_id) {
+    const mill = await getMillConnectionById(env.DB, connection.id);
+    return mill ? millConnectionAsProviderRow(mill) : null;
+  }
+  return getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
+}
+
 export async function refreshConnection(
   env: AppEnv,
   fetchImpl: FetchLike,
@@ -162,43 +183,68 @@ export async function refreshConnection(
   force = false,
 ): Promise<string> {
   const owner = randomToken(8);
-  const locked = await acquireRefreshLock(env.DB, connection.id, owner, now, now + REFRESH_LOCK_MS);
+  const locked = connection.mill_id
+    ? await acquireMillRefreshLock(env.DB, connection.id, owner, now, now + REFRESH_LOCK_MS)
+    : await acquireRefreshLock(env.DB, connection.id, owner, now, now + REFRESH_LOCK_MS);
   if (!locked) {
     for (let i = 0; i < 20; i += 1) {
       await sleep(50);
-      const latest = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
+      const latest = await loadLatestConnection(env, connection);
       if (!latest) throw new ProviderError("not_connected", 401);
       if (!latest.refresh_lock_until || latest.refresh_lock_until < Date.now()) {
         return decryptSecret(env.TOKEN_ENCRYPTION_KEY, latest.access_token_enc);
       }
     }
-    const latest = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
+    const latest = await loadLatestConnection(env, connection);
     if (!latest) throw new ProviderError("not_connected", 401);
     return decryptSecret(env.TOKEN_ENCRYPTION_KEY, latest.access_token_enc);
   }
 
   try {
-    const current = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
+    const current = await loadLatestConnection(env, connection);
     if (!current) throw new ProviderError("not_connected", 401);
     if (!force && current.token_expires_at !== null && Date.now() < current.token_expires_at - REFRESH_SKEW_MS) {
       return decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.access_token_enc);
     }
     const refresh = current.refresh_token_enc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.refresh_token_enc) : "";
-    if (!refresh) throw new ProviderError("refresh_unavailable", 401);
-    const tokens = await refreshTokens(fetchImpl, runtime, refresh, Date.now());
-    await updateTokens(
-      env.DB,
-      current.id,
-      current.session_id_hash,
-      await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.accessToken),
-      tokens.refreshToken ? await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.refreshToken) : current.refresh_token_enc,
-      tokens.expiresAt,
-      Date.now(),
-    );
+    if (!refresh) {
+      if (current.mill_id) await markMillNeedsReconnect(env.DB, current.id, current.mill_id, Date.now());
+      throw new ProviderError("refresh_unavailable", 401);
+    }
+    let tokens;
+    try {
+      tokens = await refreshTokens(fetchImpl, runtime, refresh, Date.now());
+    } catch (error) {
+      const rejected = error instanceof ProviderError && error.status === 401;
+      if (current.mill_id && rejected) await markMillNeedsReconnect(env.DB, current.id, current.mill_id, Date.now());
+      throw error;
+    }
+    if (current.mill_id) {
+      await updateMillTokens(
+        env.DB,
+        current.id,
+        current.mill_id,
+        await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.accessToken),
+        tokens.refreshToken ? await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.refreshToken) : current.refresh_token_enc,
+        tokens.expiresAt,
+        Date.now(),
+      );
+    } else {
+      await updateTokens(
+        env.DB,
+        current.id,
+        current.session_id_hash,
+        await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.accessToken),
+        tokens.refreshToken ? await encryptSecret(env.TOKEN_ENCRYPTION_KEY, tokens.refreshToken) : current.refresh_token_enc,
+        tokens.expiresAt,
+        Date.now(),
+      );
+    }
     logEvent("token_refreshed", { provider: runtime.id, rotated: tokens.refreshToken !== refresh, forced: force });
     return tokens.accessToken;
   } finally {
-    await releaseRefreshLock(env.DB, connection.id, owner);
+    if (connection.mill_id) await releaseMillRefreshLock(env.DB, connection.id, owner);
+    else await releaseRefreshLock(env.DB, connection.id, owner);
   }
 }
 
@@ -229,7 +275,7 @@ async function apiGetJson(
   let access = await getValidAccessToken(env, fetchImpl, runtime, connection, Date.now());
   let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
   if (response.status === 401) {
-    const latest = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
+    const latest = await loadLatestConnection(env, connection);
     if (!latest) throw new ProviderError("not_connected", 401);
     access = await refreshConnection(env, fetchImpl, runtime, latest, Date.now(), true);
     response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
@@ -302,6 +348,38 @@ export function deereConnectionsRedirect(connectionsUri: string, redirectUri: st
   } catch {
     return null;
   }
+}
+
+export interface DeereOrgAccess {
+  id: string;
+  name: string;
+  granted: boolean;
+  needsConnection: boolean;
+  connectionsUrl: string | null;
+}
+
+export async function listDeereOrganizations(
+  env: AppEnv,
+  fetchImpl: FetchLike,
+  runtime: ProviderRuntime,
+  connection: ConnectionRow,
+): Promise<DeereOrgAccess[]> {
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
+  const out: DeereOrgAccess[] = [];
+  for (const org of orgs.items) {
+    const item = named(org.id, org.name);
+    if (!item) continue;
+    const pendingUri = orgNeedsConnection(org);
+    out.push({
+      id: item.id,
+      name: item.name,
+      granted: !pendingUri,
+      needsConnection: Boolean(pendingUri),
+      connectionsUrl: pendingUri ? deereConnectionsRedirect(pendingUri, runtime.redirectUri) : null,
+    });
+  }
+  return out;
 }
 
 export async function findDeereConnectionsUrl(
