@@ -1,0 +1,6 @@
+# Copy to .dev.vars for local wrangler dev. Never commit real values.
+# Generate TOKEN_ENCRYPTION_KEY with: openssl rand -base64 32
+TOKEN_ENCRYPTION_KEY=
+DEERE_CLIENT_SECRET=
+CNH_CLIENT_SECRET=
+CNH_SUBSCRIPTION_KEY=

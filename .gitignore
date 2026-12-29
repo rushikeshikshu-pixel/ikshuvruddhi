@@ -62,6 +62,11 @@ site-editor/dist/
 site-editor/.wrangler/
 site-editor/.git_sites_backup/
 site-editor/.env*
+connect/node_modules/
+connect/.wrangler/
+connect/.dev.vars
+connect/.dev.vars.*
+!connect/.dev.vars.example
 
 # OS files
 .DS_Store

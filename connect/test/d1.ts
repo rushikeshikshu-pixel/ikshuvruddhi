@@ -1,0 +1,182 @@
+type Row = Record<string, unknown>;
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+export class MemoryD1 {
+  sessions = new Map<string, Row>();
+  states = new Map<string, Row>();
+  connections = new Map<string, Row>();
+
+  prepare(query: string) {
+    return new MemoryStatement(this, query);
+  }
+
+  async batch(statements: MemoryStatement[]) {
+    const out = [];
+    for (const statement of statements) out.push(await statement.run());
+    return out;
+  }
+
+  async exec() {
+    return {};
+  }
+}
+
+class MemoryStatement {
+  private values: unknown[] = [];
+  constructor(
+    private db: MemoryD1,
+    private sql: string,
+  ) {}
+
+  bind(...values: unknown[]) {
+    this.values = values;
+    return this;
+  }
+
+  async first<T>(colName?: string): Promise<T | null> {
+    const result = await this.all<Row>();
+    const row = result.results[0];
+    if (!row) return null;
+    if (colName) return (row[colName] as T) ?? null;
+    return row as T;
+  }
+
+  async all<T>() {
+    const results = this.select() as T[];
+    return { results, success: true, meta: { changes: 0 } };
+  }
+
+  async run() {
+    const changes = this.mutate();
+    return { results: [], success: true, meta: { changes } };
+  }
+
+  private select(): Row[] {
+    const sql = this.sql.replace(/\s+/g, " ").trim();
+    const v = this.values;
+    if (sql.startsWith("SELECT id_hash, expires_at FROM sessions WHERE id_hash = ?")) {
+      const row = this.db.sessions.get(String(v[0]));
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM oauth_states WHERE state_hash = ?")) {
+      const row = this.db.states.get(String(v[0]));
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM connections WHERE session_id_hash = ? AND provider = ? AND environment = ?")) {
+      return [...this.db.connections.values()]
+        .filter((row) => row.session_id_hash === v[0] && row.provider === v[1] && row.environment === v[2])
+        .map(clone);
+    }
+    if (sql.includes("FROM connections WHERE session_id_hash = ?")) {
+      return [...this.db.connections.values()].filter((row) => row.session_id_hash === v[0]).map(clone);
+    }
+    throw new Error(`unsupported select: ${sql}`);
+  }
+
+  private mutate(): number {
+    const sql = this.sql.replace(/\s+/g, " ").trim();
+    const v = this.values;
+    if (sql.startsWith("INSERT INTO sessions")) {
+      this.db.sessions.set(String(v[0]), { id_hash: v[0], created_at: v[1], expires_at: v[2] });
+      return 1;
+    }
+    if (sql.startsWith("INSERT INTO oauth_states")) {
+      this.db.states.set(String(v[0]), {
+        state_hash: v[0],
+        session_id_hash: v[1],
+        provider: v[2],
+        environment: v[3],
+        code_verifier_enc: v[4],
+        return_to: v[5],
+        created_at: v[6],
+        expires_at: v[7],
+        consumed_at: null,
+      });
+      return 1;
+    }
+    if (sql.startsWith("UPDATE oauth_states SET consumed_at")) {
+      const row = this.db.states.get(String(v[1]));
+      if (!row || row.consumed_at) return 0;
+      row.consumed_at = v[0];
+      return 1;
+    }
+    if (sql.startsWith("INSERT INTO connections")) {
+      this.db.connections.set(String(v[0]), {
+        id: v[0],
+        session_id_hash: v[1],
+        provider: v[2],
+        environment: v[3],
+        access_token_enc: v[4],
+        refresh_token_enc: v[5],
+        token_expires_at: v[6],
+        scope: v[7],
+        pending_org_connection: v[8],
+        org_connect_started_at: v[9],
+        refresh_lock_until: null,
+        refresh_lock_owner: null,
+        created_at: v[10],
+        updated_at: v[11],
+      });
+      return 1;
+    }
+    if (sql.startsWith("UPDATE connections SET access_token_enc = ?, refresh_token_enc = ?, token_expires_at = ?, scope = ?")) {
+      const row = [...this.db.connections.values()].find((item) => item.id === v[8] && item.session_id_hash === v[9]);
+      if (!row) return 0;
+      row.access_token_enc = v[0];
+      row.refresh_token_enc = v[1];
+      row.token_expires_at = v[2];
+      row.scope = v[3];
+      row.pending_org_connection = v[4];
+      row.org_connect_started_at = v[5];
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      row.updated_at = v[6];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE connections SET access_token_enc = ?, refresh_token_enc = ?, token_expires_at = ?,")) {
+      const row = [...this.db.connections.values()].find((item) => item.id === v[4] && item.session_id_hash === v[5]);
+      if (!row) return 0;
+      row.access_token_enc = v[0];
+      row.refresh_token_enc = v[1];
+      row.token_expires_at = v[2];
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      row.updated_at = v[3];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE connections SET pending_org_connection")) {
+      const row = [...this.db.connections.values()].find((item) => item.id === v[3] && item.session_id_hash === v[4]);
+      if (!row) return 0;
+      row.pending_org_connection = v[0];
+      row.org_connect_started_at = v[1];
+      row.updated_at = v[2];
+      return 1;
+    }
+    if (sql.startsWith("DELETE FROM connections WHERE id = ? AND session_id_hash = ?")) {
+      const row = this.db.connections.get(String(v[0]));
+      if (!row || row.session_id_hash !== v[1]) return 0;
+      this.db.connections.delete(String(v[0]));
+      return 1;
+    }
+    if (sql.startsWith("UPDATE connections SET refresh_lock_until = ?, refresh_lock_owner = ?")) {
+      const row = this.db.connections.get(String(v[2]));
+      if (!row) return 0;
+      const now = Number(v[3]);
+      if (row.refresh_lock_until && Number(row.refresh_lock_until) >= now) return 0;
+      row.refresh_lock_until = v[0];
+      row.refresh_lock_owner = v[1];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE connections SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE id = ? AND refresh_lock_owner = ?")) {
+      const row = this.db.connections.get(String(v[0]));
+      if (!row || row.refresh_lock_owner !== v[1]) return 0;
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      return 1;
+    }
+    throw new Error(`unsupported mutate: ${sql}`);
+  }
+}

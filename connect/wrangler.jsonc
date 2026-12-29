@@ -1,0 +1,51 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "cane-os-connect",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-29",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "head_sampling_rate": 1 },
+    "traces": { "enabled": true, "head_sampling_rate": 0.05 }
+  },
+  "vars": {
+    "PUBLIC_ORIGIN": "https://ikshuintelligence.com",
+    "REDIRECT_URI": "https://ikshuintelligence.com/callback",
+    "DEERE_CLIENT_ID": "0oay8nlb9bx5v7rpA5d7",
+    "DEERE_ENVIRONMENT": "production",
+    "CNH_CLIENT_ID": "trAYD2pctnANw3FBcM7r8rO5085L6ACT",
+    "CNH_ENVIRONMENT": "production",
+    "CNH_CONNECTION": "PROD-ADFS-CONN"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "cane-os-connect",
+      "database_id": "00000000-0000-4000-8000-000000000001",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "env": {
+    "sandbox": {
+      "name": "cane-os-connect-sandbox",
+      "vars": {
+        "PUBLIC_ORIGIN": "http://127.0.0.1:8787",
+        "REDIRECT_URI": "http://localhost:9090/callback",
+        "DEERE_CLIENT_ID": "0oay8nlb9bx5v7rpA5d7",
+        "DEERE_ENVIRONMENT": "sandbox",
+        "CNH_CLIENT_ID": "trAYD2pctnANw3FBcM7r8rO5085L6ACT",
+        "CNH_ENVIRONMENT": "staging",
+        "CNH_CONNECTION": "STG-ADFS-CONN"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "cane-os-connect-sandbox",
+          "database_id": "00000000-0000-4000-8000-000000000002",
+          "migrations_dir": "migrations"
+        }
+      ]
+    }
+  }
+}
