@@ -17,6 +17,11 @@ interface D1Database {
   exec(query: string): Promise<unknown>;
 }
 
+interface ScheduledEvent {
+  scheduledTime: number;
+  cron: string;
+}
+
 interface Env {
   DB: D1Database;
   PUBLIC_ORIGIN: string;
@@ -26,12 +31,10 @@ interface Env {
   CNH_CLIENT_ID: string;
   CNH_ENVIRONMENT: string;
   CNH_CONNECTION: string;
+  CNH_USE_PKCE?: string;
   TOKEN_ENCRYPTION_KEY: string;
   DEERE_CLIENT_SECRET: string;
   CNH_CLIENT_SECRET: string;
   CNH_SUBSCRIPTION_KEY: string;
-}
-
-interface D1ResultMeta {
-  changes?: number;
+  MOCK_PROVIDERS?: string;
 }

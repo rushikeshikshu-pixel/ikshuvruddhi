@@ -73,6 +73,16 @@ class MemoryStatement {
     if (sql.includes("FROM connections WHERE session_id_hash = ?")) {
       return [...this.db.connections.values()].filter((row) => row.session_id_hash === v[0]).map(clone);
     }
+    if (sql.includes("FROM connections c") && sql.includes("INNER JOIN sessions")) {
+      const expired = new Set(
+        [...this.db.sessions.values()].filter((row) => Number(row.expires_at) <= Number(v[0])).map((row) => row.id_hash),
+      );
+      return [...this.db.connections.values()].filter((row) => expired.has(row.session_id_hash)).map(clone);
+    }
+    if (sql.startsWith("SELECT COUNT(*) AS n FROM oauth_states WHERE expires_at <= ?")) {
+      const n = [...this.db.states.values()].filter((row) => Number(row.expires_at) <= Number(v[0])).length;
+      return [{ n }];
+    }
     throw new Error(`unsupported select: ${sql}`);
   }
 
@@ -169,6 +179,41 @@ class MemoryStatement {
       row.refresh_lock_until = v[0];
       row.refresh_lock_owner = v[1];
       return 1;
+    }
+    if (sql.startsWith("DELETE FROM oauth_states WHERE expires_at <= ?")) {
+      let changes = 0;
+      for (const [key, row] of this.db.states) {
+        const expired = Number(row.expires_at) <= Number(v[0]);
+        const consumedOld = row.consumed_at != null && Number(row.consumed_at) <= Number(v[1]);
+        if (expired || consumedOld) {
+          this.db.states.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
+    }
+    if (sql.startsWith("DELETE FROM connections WHERE session_id_hash IN")) {
+      const expired = new Set(
+        [...this.db.sessions.values()].filter((row) => Number(row.expires_at) <= Number(v[0])).map((row) => row.id_hash),
+      );
+      let changes = 0;
+      for (const [key, row] of this.db.connections) {
+        if (expired.has(row.session_id_hash)) {
+          this.db.connections.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
+    }
+    if (sql.startsWith("DELETE FROM sessions WHERE expires_at <= ?")) {
+      let changes = 0;
+      for (const [key, row] of this.db.sessions) {
+        if (Number(row.expires_at) <= Number(v[0])) {
+          this.db.sessions.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
     }
     if (sql.startsWith("UPDATE connections SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE id = ? AND refresh_lock_owner = ?")) {
       const row = this.db.connections.get(String(v[0]));

@@ -14,7 +14,9 @@ export interface AppEnv {
   CNH_CONNECTION: string;
   CNH_CLIENT_SECRET: string;
   CNH_SUBSCRIPTION_KEY: string;
+  CNH_USE_PKCE?: string;
   TOKEN_ENCRYPTION_KEY: string;
+  MOCK_PROVIDERS?: string;
 }
 
 export interface SessionRecord {
@@ -53,7 +55,14 @@ export interface InventoryResult {
   provider: ProviderId;
   organizations: NamedItem[];
   organizationCount: number;
+  organizationCountPartial: boolean;
   fields: NamedItem[];
   fieldCount: number;
+  fieldCountPartial: boolean;
   notes: string[];
+  connectionsUrl?: string | null;
+}
+
+export interface RequestBudget {
+  remaining: number;
 }

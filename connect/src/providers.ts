@@ -1,15 +1,19 @@
-import { MAX_PAGES, REFRESH_LOCK_MS, REFRESH_SKEW_MS, type ProviderRuntime } from "./config";
+import { MAX_PAGES, MAX_SUBREQUESTS, REFRESH_LOCK_MS, REFRESH_SKEW_MS, type ProviderRuntime } from "./config";
 import { decryptSecret, encryptSecret, randomToken } from "./crypto";
 import { logEvent } from "./http";
-import {
-  acquireRefreshLock,
-  getConnection,
-  releaseRefreshLock,
-  updateTokens,
-} from "./store";
-import type { AppEnv, ConnectionRow, FetchLike, InventoryResult, NamedItem, ProviderId, TokenSet } from "./types";
+import { acquireRefreshLock, getConnection, releaseRefreshLock, updateTokens } from "./store";
+import type {
+  AppEnv,
+  ConnectionRow,
+  FetchLike,
+  InventoryResult,
+  NamedItem,
+  ProviderId,
+  RequestBudget,
+  TokenSet,
+} from "./types";
 
-const OAUTH_PATHS = new Set(["/oauth2/aus78tnlaysMraFhC1t7/v1/token", "/oauth2/aus78tnlaysMraFhC1t7/v1/revoke", "/oauth/token", "/oauth/revoke"]);
+const OAUTH_SUFFIXES = ["/token", "/revoke", "/oauth/token", "/oauth/revoke", "/v1/token", "/v1/revoke"];
 
 export class ProviderError extends Error {
   status: number;
@@ -22,10 +26,8 @@ export class ProviderError extends Error {
 export function assertReadOnlyApiCall(method: string, url: string): void {
   const parsed = new URL(url);
   const upper = method.toUpperCase();
-  if (OAUTH_PATHS.has(parsed.pathname) && upper === "POST") return;
-  if (upper !== "GET") {
-    throw new ProviderError(`write_blocked:${upper}`, 405);
-  }
+  if (upper === "POST" && OAUTH_SUFFIXES.some((suffix) => parsed.pathname.endsWith(suffix))) return;
+  if (upper !== "GET") throw new ProviderError(`write_blocked:${upper}`, 405);
 }
 
 export async function providerFetch(
@@ -33,8 +35,13 @@ export async function providerFetch(
   method: string,
   url: string,
   init: RequestInit = {},
+  budget?: RequestBudget,
 ): Promise<Response> {
   assertReadOnlyApiCall(method, url);
+  if (budget) {
+    if (budget.remaining <= 0) throw new ProviderError("subrequest_budget", 503);
+    budget.remaining -= 1;
+  }
   return fetchImpl(url, { ...init, method: method.toUpperCase() });
 }
 
@@ -57,8 +64,8 @@ export async function exchangeAuthorizationCode(
     redirect_uri: runtime.redirectUri,
     client_id: runtime.clientId,
     client_secret: runtime.clientSecret,
-    code_verifier: verifier,
   });
+  if (runtime.usePkce) body.set("code_verifier", verifier);
   const response = await providerFetch(fetchImpl, "POST", runtime.tokenUrl, {
     headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body,
@@ -111,11 +118,7 @@ async function refreshTokens(
   };
 }
 
-export async function revokeRefreshToken(
-  fetchImpl: FetchLike,
-  runtime: ProviderRuntime,
-  refreshToken: string,
-): Promise<void> {
+export async function revokeRefreshToken(fetchImpl: FetchLike, runtime: ProviderRuntime, refreshToken: string): Promise<void> {
   if (!refreshToken) return;
   const body = new URLSearchParams({
     token: refreshToken,
@@ -147,7 +150,7 @@ export async function getValidAccessToken(
   const access = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, connection.access_token_enc);
   const expiresSoon = connection.token_expires_at !== null && now >= connection.token_expires_at - REFRESH_SKEW_MS;
   if (!expiresSoon) return access;
-  return refreshConnection(env, fetchImpl, runtime, connection, now);
+  return refreshConnection(env, fetchImpl, runtime, connection, now, false);
 }
 
 export async function refreshConnection(
@@ -156,6 +159,7 @@ export async function refreshConnection(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
   now: number,
+  force = false,
 ): Promise<string> {
   const owner = randomToken(8);
   const locked = await acquireRefreshLock(env.DB, connection.id, owner, now, now + REFRESH_LOCK_MS);
@@ -176,12 +180,10 @@ export async function refreshConnection(
   try {
     const current = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
     if (!current) throw new ProviderError("not_connected", 401);
-    if (current.token_expires_at !== null && Date.now() < current.token_expires_at - REFRESH_SKEW_MS) {
+    if (!force && current.token_expires_at !== null && Date.now() < current.token_expires_at - REFRESH_SKEW_MS) {
       return decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.access_token_enc);
     }
-    const refresh = current.refresh_token_enc
-      ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.refresh_token_enc)
-      : "";
+    const refresh = current.refresh_token_enc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.refresh_token_enc) : "";
     if (!refresh) throw new ProviderError("refresh_unavailable", 401);
     const tokens = await refreshTokens(fetchImpl, runtime, refresh, Date.now());
     await updateTokens(
@@ -193,7 +195,7 @@ export async function refreshConnection(
       tokens.expiresAt,
       Date.now(),
     );
-    logEvent("token_refreshed", { provider: runtime.id, rotated: tokens.refreshToken !== refresh });
+    logEvent("token_refreshed", { provider: runtime.id, rotated: tokens.refreshToken !== refresh, forced: force });
     return tokens.accessToken;
   } finally {
     await releaseRefreshLock(env.DB, connection.id, owner);
@@ -220,16 +222,17 @@ async function apiGetJson(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
   url: string,
+  budget: RequestBudget,
 ): Promise<unknown> {
   const parsed = new URL(url, runtime.apiBase);
   if (parsed.hostname !== runtime.apiHost) throw new ProviderError("blocked_host", 400);
   let access = await getValidAccessToken(env, fetchImpl, runtime, connection, Date.now());
-  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) });
+  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
   if (response.status === 401) {
     const latest = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
     if (!latest) throw new ProviderError("not_connected", 401);
-    access = await refreshConnection(env, fetchImpl, runtime, latest, Date.now());
-    response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) });
+    access = await refreshConnection(env, fetchImpl, runtime, latest, Date.now(), true);
+    response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
   }
   if (!response.ok) {
     logEvent("provider_read_failed", { provider: runtime.id, status: response.status });
@@ -260,20 +263,24 @@ async function deereCollect(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
   startUrl: string,
-): Promise<Record<string, unknown>[]> {
+  budget: RequestBudget,
+): Promise<{ items: Record<string, unknown>[]; total: number | null; partial: boolean }> {
   const items: Record<string, unknown>[] = [];
   let url: string | null = startUrl;
   let pages = 0;
-  while (url && pages < MAX_PAGES) {
-    const body = (await apiGetJson(env, fetchImpl, runtime, connection, url)) as Record<string, unknown>;
-    const values = Array.isArray(body.values) ? body.values : [];
-    for (const value of values) {
+  let total: number | null = null;
+  while (url && pages < MAX_PAGES && budget.remaining > 0) {
+    const body = (await apiGetJson(env, fetchImpl, runtime, connection, url, budget)) as Record<string, unknown>;
+    if (!Array.isArray(body.values)) throw new ProviderError("unrecognized_shape", 502);
+    if (total === null && Number.isFinite(Number(body.total))) total = Number(body.total);
+    for (const value of body.values) {
       if (value && typeof value === "object") items.push(value as Record<string, unknown>);
     }
     url = nextDeerePage(body, runtime.apiHost);
     pages += 1;
   }
-  return items;
+  const partial = Boolean(url) || (total !== null && items.length < total);
+  return { items, total, partial };
 }
 
 function orgNeedsConnection(org: Record<string, unknown>): string | null {
@@ -303,14 +310,9 @@ export async function findDeereConnectionsUrl(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
 ): Promise<string | null> {
-  const orgs = await deereCollect(
-    env,
-    fetchImpl,
-    runtime,
-    connection,
-    `${runtime.apiBase}/organizations?itemLimit=100`,
-  );
-  for (const org of orgs) {
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
+  for (const org of orgs.items) {
     const uri = orgNeedsConnection(org);
     if (uri) return deereConnectionsRedirect(uri, runtime.redirectUri);
   }
@@ -329,93 +331,89 @@ export async function readDeereInventory(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
 ): Promise<InventoryResult> {
-  const orgs = await deereCollect(
-    env,
-    fetchImpl,
-    runtime,
-    connection,
-    `${runtime.apiBase}/organizations?itemLimit=100`,
-  );
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
   const organizations: NamedItem[] = [];
   const fields: NamedItem[] = [];
   const notes: string[] = [];
-  for (const org of orgs) {
+  let fieldTotal = 0;
+  let fieldPartial = orgs.partial;
+  let connectionsUrl: string | null = null;
+  for (const org of orgs.items) {
     const item = named(org.id, org.name);
     if (item) organizations.push(item);
-    if (orgNeedsConnection(org)) {
+    const pendingUri = orgNeedsConnection(org);
+    if (pendingUri) {
       notes.push(`Organization ${item?.name || "unknown"} still needs Operations Center access.`);
+      if (!connectionsUrl) connectionsUrl = deereConnectionsRedirect(pendingUri, runtime.redirectUri);
       continue;
     }
     if (!item) continue;
+    if (budget.remaining <= 0) {
+      fieldPartial = true;
+      notes.push("Field listing stopped to stay within the request limit.");
+      break;
+    }
     const orgFields = await deereCollect(
       env,
       fetchImpl,
       runtime,
       connection,
       `${runtime.apiBase}/organizations/${encodeURIComponent(item.id)}/fields?itemLimit=100`,
+      budget,
     );
-    for (const field of orgFields) {
+    fieldTotal += orgFields.total ?? orgFields.items.length;
+    if (orgFields.partial) fieldPartial = true;
+    for (const field of orgFields.items) {
       const fieldItem = named(field.id, field.name);
       if (fieldItem) fields.push(fieldItem);
     }
   }
+  if (orgs.partial) notes.push("Organization count is partial.");
+  if (fieldPartial) notes.push("Field count is partial.");
   return {
     provider: "deere",
     organizations,
-    organizationCount: organizations.length,
+    organizationCount: orgs.total ?? organizations.length,
+    organizationCountPartial: orgs.partial,
     fields,
-    fieldCount: fields.length,
+    fieldCount: fieldPartial ? fields.length : fieldTotal || fields.length,
+    fieldCountPartial: fieldPartial,
     notes,
+    connectionsUrl,
   };
 }
 
-function cnhItems(body: unknown, key: string): Record<string, unknown>[] {
-  if (Array.isArray(body)) return body.filter((item) => item && typeof item === "object") as Record<string, unknown>[];
-  if (body && typeof body === "object") {
-    const record = body as Record<string, unknown>;
-    const list = record[key] ?? record.items ?? record.values ?? record.data;
-    if (Array.isArray(list)) return list.filter((item) => item && typeof item === "object") as Record<string, unknown>[];
+function requireArray(body: unknown, key: string): Record<string, unknown>[] {
+  if (!body || typeof body !== "object" || !Array.isArray((body as Record<string, unknown>)[key])) {
+    throw new ProviderError("unrecognized_shape", 502);
   }
-  return [];
+  return ((body as Record<string, unknown>)[key] as unknown[]).filter(
+    (item) => item && typeof item === "object",
+  ) as Record<string, unknown>[];
 }
 
-function cnhNextPage(body: unknown, currentPage: number): number | null {
-  if (!body || typeof body !== "object") return null;
-  const record = body as Record<string, unknown>;
-  const pagination = (record.pagination || record.page || record.metadata) as Record<string, unknown> | undefined;
-  const totalPages = Number(pagination?.totalPageCount ?? record.totalPageCount);
-  if (Number.isFinite(totalPages) && currentPage < totalPages) return currentPage + 1;
-  const links = Array.isArray(record.links) ? record.links : [];
-  for (const link of links) {
-    if (link && typeof link === "object" && String((link as { rel?: string }).rel).toLowerCase() === "next") {
-      return currentPage + 1;
+function fieldsFromOverview(overview: unknown): NamedItem[] {
+  if (!overview || typeof overview !== "object" || !Array.isArray((overview as { growers?: unknown }).growers)) {
+    throw new ProviderError("unrecognized_shape", 502);
+  }
+  const fields: NamedItem[] = [];
+  for (const grower of (overview as { growers: unknown[] }).growers) {
+    if (!grower || typeof grower !== "object" || !Array.isArray((grower as { farms?: unknown }).farms)) {
+      throw new ProviderError("unrecognized_shape", 502);
+    }
+    for (const farm of (grower as { farms: unknown[] }).farms) {
+      if (!farm || typeof farm !== "object" || !Array.isArray((farm as { fields?: unknown }).fields)) {
+        throw new ProviderError("unrecognized_shape", 502);
+      }
+      for (const field of (farm as { fields: unknown[] }).fields) {
+        if (!field || typeof field !== "object") throw new ProviderError("unrecognized_shape", 502);
+        const item = named((field as { id?: unknown }).id, (field as { name?: unknown }).name);
+        if (item) fields.push(item);
+      }
     }
   }
-  return null;
-}
-
-async function cnhCollect(
-  env: AppEnv,
-  fetchImpl: FetchLike,
-  runtime: ProviderRuntime,
-  connection: ConnectionRow,
-  path: string,
-  key: string,
-): Promise<Record<string, unknown>[]> {
-  const items: Record<string, unknown>[] = [];
-  let page = 1;
-  for (let i = 0; i < MAX_PAGES; i += 1) {
-    const url = new URL(`${runtime.apiBase}${path}`);
-    url.searchParams.set("pageNumber", String(page));
-    url.searchParams.set("pageSize", "100");
-    const body = await apiGetJson(env, fetchImpl, runtime, connection, url.toString());
-    const batch = cnhItems(body, key);
-    items.push(...batch);
-    const next = cnhNextPage(body, page);
-    if (!next || batch.length === 0) break;
-    page = next;
-  }
-  return items;
+  return fields;
 }
 
 export async function readCnhInventory(
@@ -424,83 +422,42 @@ export async function readCnhInventory(
   runtime: ProviderRuntime,
   connection: ConnectionRow,
 ): Promise<InventoryResult> {
-  const companies = await cnhCollect(env, fetchImpl, runtime, connection, "/companies", "companies");
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const companiesBody = await apiGetJson(env, fetchImpl, runtime, connection, `${runtime.apiBase}/companies`, budget);
+  const companies = requireArray(companiesBody, "companies");
   const organizations: NamedItem[] = [];
   const fields: NamedItem[] = [];
+  const notes: string[] = [];
+  let partial = false;
   for (const company of companies) {
-    const item = named(company.id ?? company.companyId, company.name ?? company.companyName);
-    if (!item) continue;
+    const item = named(company.id, company.name);
+    if (!item) throw new ProviderError("unrecognized_shape", 502);
     organizations.push(item);
-    try {
-      const overview = (await apiGetJson(
-        env,
-        fetchImpl,
-        runtime,
-        connection,
-        `${runtime.apiBase}/companies/${encodeURIComponent(item.id)}/overview`,
-      )) as Record<string, unknown>;
-      const growers = Array.isArray(overview.growers) ? overview.growers : [];
-      for (const grower of growers) {
-        if (!grower || typeof grower !== "object") continue;
-        const farms = Array.isArray((grower as { farms?: unknown }).farms) ? (grower as { farms: unknown[] }).farms : [];
-        for (const farm of farms) {
-          if (!farm || typeof farm !== "object") continue;
-          const farmFields = Array.isArray((farm as { fields?: unknown }).fields)
-            ? (farm as { fields: unknown[] }).fields
-            : [];
-          for (const field of farmFields) {
-            if (!field || typeof field !== "object") continue;
-            const fieldItem = named((field as { id?: unknown }).id, (field as { name?: unknown }).name);
-            if (fieldItem) fields.push(fieldItem);
-          }
-        }
-      }
-    } catch {
-      const growers = await cnhCollect(
-        env,
-        fetchImpl,
-        runtime,
-        connection,
-        `/companies/${encodeURIComponent(item.id)}/growers`,
-        "growers",
-      );
-      for (const grower of growers) {
-        const growerId = String(grower.id || "");
-        if (!growerId) continue;
-        const farms = await cnhCollect(
-          env,
-          fetchImpl,
-          runtime,
-          connection,
-          `/companies/${encodeURIComponent(item.id)}/growers/${encodeURIComponent(growerId)}/farms`,
-          "farms",
-        );
-        for (const farm of farms) {
-          const farmId = String(farm.id || "");
-          if (!farmId) continue;
-          const farmFields = await cnhCollect(
-            env,
-            fetchImpl,
-            runtime,
-            connection,
-            `/companies/${encodeURIComponent(item.id)}/farms/${encodeURIComponent(farmId)}/fields`,
-            "fields",
-          );
-          for (const field of farmFields) {
-            const fieldItem = named(field.id, field.name);
-            if (fieldItem) fields.push(fieldItem);
-          }
-        }
-      }
+    if (budget.remaining <= 0) {
+      partial = true;
+      notes.push("Field listing stopped to stay within the request limit.");
+      break;
     }
+    const overview = await apiGetJson(
+      env,
+      fetchImpl,
+      runtime,
+      connection,
+      `${runtime.apiBase}/companies/${encodeURIComponent(item.id)}/overview`,
+      budget,
+    );
+    fields.push(...fieldsFromOverview(overview));
   }
+  if (partial) notes.push("Field count is partial.");
   return {
     provider: "cnh",
     organizations,
     organizationCount: organizations.length,
+    organizationCountPartial: false,
     fields,
     fieldCount: fields.length,
-    notes: [],
+    fieldCountPartial: partial,
+    notes,
   };
 }
 
@@ -513,10 +470,6 @@ export async function readInventory(
   return runtime.id === "deere"
     ? readDeereInventory(env, fetchImpl, runtime, connection)
     : readCnhInventory(env, fetchImpl, runtime, connection);
-}
-
-export function shortList(items: NamedItem[], limit: number): NamedItem[] {
-  return items.slice(0, limit);
 }
 
 export type { ProviderId };

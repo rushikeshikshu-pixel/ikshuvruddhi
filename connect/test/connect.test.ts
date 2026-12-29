@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { handleRequest } from "../src/index";
+import { cleanupExpired, handleRequest } from "../src/index";
 import { decryptSecret } from "../src/crypto";
 import { assertReadOnlyApiCall } from "../src/providers";
 import type { AppEnv } from "../src/types";
@@ -59,15 +59,41 @@ describe("connect page", () => {
     expect(html).toContain("read-only");
     expect(html).toContain("only reads organization, company, and field names");
     expect(html).not.toMatch(/sync/i);
+    expect(html).not.toContain("TOKEN_ENCRYPTION_KEY");
+    expect(response.headers.get("Referrer-Policy")).toBe("same-origin");
   });
 
-  it("fails closed when secrets are missing", async () => {
-    const response = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect/start?provider=deere"),
-      env(new MemoryD1(), { TOKEN_ENCRYPTION_KEY: "", DEERE_CLIENT_SECRET: "" }),
+  it("gates providers independently and hides secret names", async () => {
+    const appEnv = env(new MemoryD1(), { CNH_CLIENT_SECRET: "", CNH_SUBSCRIPTION_KEY: "" });
+    const page = await handleRequest(new Request("https://ikshuintelligence.com/connect"), appEnv);
+    const html = await page.text();
+    expect(html).toContain("/connect/start?provider=deere");
+    expect(html).toContain("This provider is not available yet");
+    expect(html).not.toContain("CNH_CLIENT_SECRET");
+    const deere = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/start?provider=deere", { headers: { Cookie: cookieFrom(page) } }),
+      appEnv,
     );
-    expect(response.status).toBe(303);
-    expect(response.headers.get("Location")).toBe("/connect?error=config");
+    expect(deere.headers.get("Location")).toContain("signin.johndeere.com");
+    const cnh = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/start?provider=cnh", { headers: { Cookie: cookieFrom(page) } }),
+      appEnv,
+    );
+    expect(cnh.headers.get("Location")).toBe("/connect?error=config");
+  });
+
+  it("starts OAuth from a provider query and passes unrelated prefixed paths through", async () => {
+    const appEnv = env();
+    const started = await handleRequest(new Request("https://ikshuintelligence.com/connect?provider=deere"), appEnv);
+    expect(started.status).toBe(303);
+    expect(started.headers.get("Location")).toBe("/connect/start?provider=deere");
+    const passed = await handleRequest(
+      new Request("https://ikshuintelligence.com/connection"),
+      appEnv,
+      fetch,
+      async () => new Response("pages-origin", { status: 200 }),
+    );
+    expect(await passed.text()).toBe("pages-origin");
   });
 });
 
@@ -154,6 +180,7 @@ describe("provider flows", () => {
         orgCalls += 1;
         if (orgCalls === 1) {
           return Response.json({
+            total: 1,
             values: [
               {
                 id: "11",
@@ -165,12 +192,14 @@ describe("provider flows", () => {
           });
         }
         return Response.json({
+          total: 1,
           values: [{ id: "11", name: "Mill Org", links: [{ rel: "manage_connections", uri: "https://connections.deere.com/x" }] }],
           links: [],
         });
       }
       if (url.includes("/fields")) {
         return Response.json({
+          total: 2,
           values: [
             { id: "f1", name: "North field" },
             { id: "f2", name: "South field" },
@@ -212,15 +241,15 @@ describe("provider flows", () => {
     expect(JSON.stringify(body)).not.toContain("deere-access");
   });
 
-  it("completes CNH OAuth and returns to the partnership portal", async () => {
+  it("completes CNH OAuth and stays on connect when the brand is unknown", async () => {
     const appEnv = env();
     const first = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect?provider=cnh&from=partnership&brand=caseih"),
+      new Request("https://ikshuintelligence.com/connect?from=partnership"),
       appEnv,
     );
     const cookie = cookieFrom(first);
     const started = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect/start?provider=cnh&from=partnership&brand=caseih", {
+      new Request("https://ikshuintelligence.com/connect/start?provider=cnh&from=partnership", {
         headers: { Cookie: cookie },
       }),
       appEnv,
@@ -229,12 +258,14 @@ describe("provider flows", () => {
     expect(location).toContain("https://identity.cnhind.com/authorize");
     expect(location).toContain("audience=");
     expect(location).toContain("connection=PROD-ADFS-CONN");
+    expect(location).not.toContain("code_challenge=");
     const state = new URL(location).searchParams.get("state") || "";
     const fetchMock = mockFetch(async (url) => {
       if (url.includes("/oauth/token")) {
         return Response.json({ access_token: "cnh-access", refresh_token: "cnh-refresh", expires_in: 1800 });
       }
       if (url.includes("/companies") && !url.includes("/overview")) {
+        expect(url).not.toContain("pageNumber");
         return Response.json({ companies: [{ id: "ACC1", name: "Grower Co" }] });
       }
       if (url.includes("/overview")) {
@@ -250,7 +281,7 @@ describe("provider flows", () => {
       appEnv,
       fetchMock,
     );
-    expect(callback.headers.get("Location")).toBe("https://fieldops.caseih.com");
+    expect(callback.headers.get("Location")).toBe("/connect?notice=connected&from=partnership");
 
     const inventory = await handleRequest(
       new Request("https://ikshuintelligence.com/connect/inventory?provider=cnh", { headers: { Cookie: cookie } }),
@@ -271,8 +302,8 @@ describe("isolation, refresh, disconnect, writes", () => {
     const state = new URL(a.location).searchParams.get("state") || "";
     const fetchMock = mockFetch(async (url) => {
       if (url.includes("/token")) return Response.json({ access_token: "secret-a", refresh_token: "r-a", expires_in: 3600 });
-      if (url.includes("/organizations")) return Response.json({ values: [{ id: "1", name: "A", links: [] }], links: [] });
-      if (url.includes("/fields")) return Response.json({ values: [], links: [] });
+      if (url.includes("/organizations")) return Response.json({ total: 1, values: [{ id: "1", name: "A", links: [] }], links: [] });
+      if (url.includes("/fields")) return Response.json({ total: 0, values: [], links: [] });
       return new Response("no", { status: 404 });
     });
     await handleRequest(
@@ -347,7 +378,7 @@ describe("isolation, refresh, disconnect, writes", () => {
       if (url.includes("/token") || url.includes("/revoke")) {
         return Response.json({ access_token: "x", refresh_token: "y", expires_in: 3600 });
       }
-      if (url.includes("/organizations")) return Response.json({ values: [], links: [] });
+      if (url.includes("/organizations")) return Response.json({ total: 0, values: [], links: [] });
       return new Response("{}", { status: 200 });
     });
     await handleRequest(
@@ -382,5 +413,124 @@ describe("isolation, refresh, disconnect, writes", () => {
     expect(() =>
       assertReadOnlyApiCall("POST", "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/token"),
     ).not.toThrow();
+  });
+
+  it("accepts disconnect when Origin is null but Sec-Fetch-Site is same-origin", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const started = await start(appEnv, "deere");
+    const state = new URL(started.location).searchParams.get("state") || "";
+    const fetchMock = mockFetch(async (url) => {
+      if (url.includes("/token") || url.includes("/revoke")) {
+        return Response.json({ access_token: "x", refresh_token: "y", expires_in: 3600, total: 0, values: [], links: [] });
+      }
+      if (url.includes("/organizations")) return Response.json({ total: 0, values: [], links: [] });
+      return new Response("{}", { status: 200 });
+    });
+    await handleRequest(
+      new Request(`https://ikshuintelligence.com/callback?code=z&state=${state}`, { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    const disconnect = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/disconnect", {
+        method: "POST",
+        headers: {
+          Cookie: started.cookie,
+          Origin: "null",
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: "provider=deere",
+      }),
+      appEnv,
+      fetchMock,
+    );
+    expect(disconnect.status).toBe(303);
+    expect(db.connections.size).toBe(0);
+  });
+
+  it("forces a refresh after a 401 on a token that is not near expiry", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const started = await start(appEnv, "cnh");
+    const state = new URL(started.location).searchParams.get("state") || "";
+    let refreshCount = 0;
+    let companyCalls = 0;
+    const fetchMock = mockFetch(async (url, init) => {
+      if (url.includes("/oauth/token")) {
+        const body = String(init?.body || "");
+        if (body.includes("grant_type=refresh_token")) {
+          refreshCount += 1;
+          return Response.json({ access_token: "fresh-access", refresh_token: "fresh-refresh", expires_in: 1800 });
+        }
+        return Response.json({ access_token: "old-access", refresh_token: "old-refresh", expires_in: 3600 });
+      }
+      if (url.includes("/companies") && !url.includes("overview")) {
+        companyCalls += 1;
+        if (companyCalls === 1) return new Response("no", { status: 401 });
+        expect(String((init?.headers as Record<string, string>)?.Authorization || "")).toContain("fresh-access");
+        return Response.json({ companies: [] });
+      }
+      return new Response("no", { status: 404 });
+    });
+    await handleRequest(
+      new Request(`https://ikshuintelligence.com/callback?code=c&state=${state}`, { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    const inventory = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/inventory?provider=cnh", { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    expect(inventory.status).toBe(200);
+    expect(refreshCount).toBe(1);
+  });
+
+  it("treats an unrecognized CNH shape as an error", async () => {
+    const appEnv = env();
+    const started = await start(appEnv, "cnh");
+    const state = new URL(started.location).searchParams.get("state") || "";
+    const fetchMock = mockFetch(async (url) => {
+      if (url.includes("/oauth/token")) {
+        return Response.json({ access_token: "cnh-access", refresh_token: "cnh-refresh", expires_in: 1800 });
+      }
+      return Response.json({ unexpected: true });
+    });
+    await handleRequest(
+      new Request(`https://ikshuintelligence.com/callback?code=c&state=${state}`, { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    const inventory = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect/inventory?provider=cnh", { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    expect(inventory.status).toBe(502);
+  });
+
+  it("deletes expired sessions and their connections", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const started = await start(appEnv, "deere");
+    const state = new URL(started.location).searchParams.get("state") || "";
+    const fetchMock = mockFetch(async (url) => {
+      if (url.includes("/token") || url.includes("/revoke")) {
+        return Response.json({ access_token: "x", refresh_token: "y", expires_in: 3600 });
+      }
+      if (url.includes("/organizations")) return Response.json({ total: 0, values: [], links: [] });
+      return new Response("{}", { status: 200 });
+    });
+    await handleRequest(
+      new Request(`https://ikshuintelligence.com/callback?code=z&state=${state}`, { headers: { Cookie: started.cookie } }),
+      appEnv,
+      fetchMock,
+    );
+    for (const session of db.sessions.values()) session.expires_at = Date.now() - 1;
+    await cleanupExpired(appEnv, fetchMock);
+    expect(db.sessions.size).toBe(0);
+    expect(db.connections.size).toBe(0);
   });
 });

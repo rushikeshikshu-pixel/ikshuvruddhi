@@ -4,7 +4,7 @@ export function htmlResponse(body: string, status = 200, extraHeaders?: HeadersI
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   return new Response(body, { status, headers });
@@ -14,7 +14,7 @@ export function jsonResponse(data: unknown, status = 200, extraHeaders?: Headers
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   return new Response(JSON.stringify(data), { status, headers });
 }
 
@@ -22,7 +22,7 @@ export function redirectResponse(location: string, extraHeaders?: HeadersInit): 
   const headers = new Headers(extraHeaders);
   headers.set("Location", location);
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   return new Response(null, { status: 303, headers });
 }
 
@@ -51,12 +51,6 @@ export function sessionCookie(rawId: string, origin: string, maxAgeSec: number):
   return parts.join("; ");
 }
 
-export function clearSessionCookie(origin: string): string {
-  const parts = [`${SESSION_COOKIE}=`, "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0"];
-  if (cookieSecure(origin)) parts.push("Secure");
-  return parts.join("; ");
-}
-
 export function escapeHtml(value: string): string {
   return value
     .replace(/&/g, "&amp;")
@@ -73,4 +67,11 @@ export function logEvent(event: string, fields: Record<string, string | number |
 export function safePath(pathname: string): string {
   if (pathname.length > 1 && pathname.endsWith("/")) return pathname.slice(0, -1);
   return pathname;
+}
+
+export function csrfOk(request: Request): boolean {
+  const requestOrigin = new URL(request.url).origin;
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== "null") return origin === requestOrigin;
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
 }

@@ -1,16 +1,23 @@
 import {
   SESSION_COOKIE,
   SESSION_TTL_MS,
-  deereRuntime,
   cnhRuntime,
+  deereReady,
+  cnhReady,
+  deereRuntime,
+  globalReady,
   isAllowedPartnershipUrl,
-  missingSecrets,
+  isHandledPath,
+  mockEnabled,
   parseProvider,
+  partnershipLinks,
   partnershipReturnUrl,
+  providerReady,
   runtimeFor,
 } from "./config";
 import { decryptSecret, encryptSecret, pkcePair, randomToken } from "./crypto";
 import {
+  csrfOk,
   htmlResponse,
   jsonResponse,
   logEvent,
@@ -19,6 +26,7 @@ import {
   safePath,
   sessionCookie,
 } from "./http";
+import { handleMockProvider } from "./mock";
 import { renderConnectPage, renderMessagePage } from "./pages";
 import {
   exchangeAuthorizationCode,
@@ -29,14 +37,17 @@ import {
 import {
   consumeOAuthState,
   deleteConnection,
+  deleteExpiredData,
   getConnection,
   insertOAuthState,
   listConnections,
+  listExpiredConnections,
   loadOrCreateSession,
+  loadSession,
   setPendingOrgConnection,
   upsertConnection,
 } from "./store";
-import type { AppEnv, FetchLike, ProviderId } from "./types";
+import type { AppEnv, FetchLike, ProviderId, SessionRecord } from "./types";
 
 function withSessionCookie(response: Response, rawId: string, origin: string, setCookie: boolean): Response {
   if (!setCookie) return response;
@@ -45,93 +56,140 @@ function withSessionCookie(response: Response, rawId: string, origin: string, se
   return new Response(response.body, { status: response.status, headers });
 }
 
-function originOf(request: Request, env: AppEnv): string {
-  const url = new URL(request.url);
-  if (env.PUBLIC_ORIGIN) return env.PUBLIC_ORIGIN.replace(/\/$/, "");
-  return url.origin;
-}
-
 async function readForm(request: Request): Promise<URLSearchParams> {
-  const text = await request.text();
-  return new URLSearchParams(text);
+  return new URLSearchParams(await request.text());
 }
 
-function csrfOk(request: Request, env: AppEnv): boolean {
-  const origin = request.headers.get("Origin");
-  const expected = originOf(request, env);
-  if (origin) return origin === expected || origin === new URL(request.url).origin;
-  const site = request.headers.get("Sec-Fetch-Site");
-  return site === "same-origin" || site === "none" || site === null;
+async function pageModel(env: AppEnv, session: SessionRecord | null, extra: Record<string, unknown> = {}) {
+  const connections =
+    session && globalReady(env)
+      ? await listConnections(env.DB, session.idHash, {
+          deere: deereRuntime(env).environment,
+          cnh: cnhRuntime(env).environment,
+        })
+      : [];
+  return {
+    deereReady: deereReady(env),
+    cnhReady: cnhReady(env),
+    deereConnected: connections.some((row) => row.provider === "deere"),
+    cnhConnected: connections.some((row) => row.provider === "cnh"),
+    ...extra,
+  };
 }
 
-export async function handleRequest(request: Request, env: AppEnv, fetchImpl: FetchLike = fetch): Promise<Response> {
+export async function cleanupExpired(env: AppEnv, fetchImpl: FetchLike = fetch, now = Date.now()): Promise<void> {
+  if (!env.DB) return;
+  const expired = await listExpiredConnections(env.DB, now);
+  for (const row of expired) {
+    if (!row.refresh_token_enc || !env.TOKEN_ENCRYPTION_KEY) continue;
+    try {
+      const refresh = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, row.refresh_token_enc);
+      await revokeRefreshToken(fetchImpl, runtimeFor(env, row.provider), refresh);
+    } catch {
+      logEvent("cleanup_revoke_skipped", { provider: row.provider });
+    }
+  }
+  const result = await deleteExpiredData(env.DB, now);
+  logEvent("cleanup_expired", { sessions: result.sessions, connections: expired.length });
+}
+
+export async function handleRequest(
+  request: Request,
+  env: AppEnv,
+  fetchImpl: FetchLike = fetch,
+  originFetch: FetchLike = fetch,
+): Promise<Response> {
   const url = new URL(request.url);
   const path = safePath(url.pathname);
   const now = Date.now();
-  const origin = new URL(request.url).origin;
+  const origin = url.origin;
+
+  if (!isHandledPath(path)) {
+    if (request.headers.get("x-caneos-origin-pass") === "1") {
+      return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
+    }
+    try {
+      const headers = new Headers(request.headers);
+      headers.set("x-caneos-origin-pass", "1");
+      return await originFetch(new Request(request, { headers }));
+    } catch {
+      return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
+    }
+  }
+
+  if (path.startsWith("/connect/mock/")) {
+    if (!mockEnabled(env)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
+    return handleMockProvider(request);
+  }
 
   if (path === "/connect/health") {
-    const missing = missingSecrets(env);
-    return jsonResponse({ ok: missing.length === 0, missing: missing.length ? missing : undefined });
+    return jsonResponse({
+      ok: globalReady(env),
+      deere: deereReady(env),
+      cnh: cnhReady(env),
+    });
   }
 
   const cookies = parseCookies(request.headers.get("Cookie"));
-  const { session, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
-  const wrap = (response: Response) => withSessionCookie(response, session.rawId, origin, setCookie);
-
-  const missing = missingSecrets(env);
-  const configured = missing.length === 0;
-  const deereEnv = deereRuntime(env).environment;
-  const cnhEnv = cnhRuntime(env).environment;
 
   if (path === "/connect" && request.method === "GET") {
-    const connections = configured
-      ? await listConnections(env.DB, session.idHash, { deere: deereEnv, cnh: cnhEnv })
-      : [];
+    const { session, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
+    const wrap = (response: Response) => withSessionCookie(response, session.rawId, origin, setCookie);
+    const provider = parseProvider(url.searchParams.get("provider"));
     const notice = url.searchParams.get("notice") || undefined;
     const error = url.searchParams.get("error") || undefined;
-    const brand = url.searchParams.get("brand");
+    const partnership = url.searchParams.get("from") === "partnership";
+    if (provider && !notice && !error && providerReady(env, provider)) {
+      const start = new URL("/connect/start", origin);
+      start.searchParams.set("provider", provider);
+      if (provider === "cnh" && partnership) start.searchParams.set("from", "partnership");
+      const brand = url.searchParams.get("brand");
+      if (brand) start.searchParams.set("brand", brand);
+      return wrap(redirectResponse(start.pathname + start.search));
+    }
     return wrap(
       htmlResponse(
-        renderConnectPage({
-          configured,
-          missing,
-          deereConnected: connections.some((row) => row.provider === "deere"),
-          cnhConnected: connections.some((row) => row.provider === "cnh"),
-          notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : undefined,
-          error:
-            error === "denied"
-              ? "Sign-in was cancelled."
-              : error === "state"
-                ? "This sign-in could not be verified. Start again from this page."
-                : error === "config"
-                  ? "Connections are unavailable until required secrets are configured."
-                  : error === "failed"
-                    ? "The connection could not be completed."
-                    : undefined,
-          partnershipBrand: brand,
-        }),
+        renderConnectPage(
+          await pageModel(env, session, {
+            notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : undefined,
+            error:
+              error === "denied"
+                ? "Sign-in was cancelled."
+                : error === "state"
+                  ? "This sign-in could not be verified. Start again from this page."
+                  : error === "config"
+                    ? "That connection is not available yet."
+                    : error === "failed"
+                      ? "The connection could not be completed."
+                      : undefined,
+            partnership,
+            focusProvider: provider,
+            returnLinks: partnership ? partnershipLinks(env) : undefined,
+          }),
+        ),
       ),
     );
   }
 
   if (path === "/connect/start" && request.method === "GET") {
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    const { session, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
+    const wrap = (response: Response) => withSessionCookie(response, session.rawId, origin, setCookie);
     const provider = parseProvider(url.searchParams.get("provider"));
     if (!provider) return wrap(htmlResponse(renderMessagePage("Unknown provider", "Choose John Deere or CNH FieldOps."), 400));
+    if (!providerReady(env, provider)) return wrap(redirectResponse("/connect?error=config"));
     const runtime = runtimeFor(env, provider);
-    const { verifier, challenge } = await pkcePair();
+    const pkce = runtime.usePkce ? await pkcePair() : { verifier: "", challenge: "" };
     const state = randomToken(24);
     let returnTo: string | null = "/connect";
     if (provider === "cnh" && url.searchParams.get("from") === "partnership") {
-      returnTo = partnershipReturnUrl(env, url.searchParams.get("brand")) || "/connect";
+      returnTo = partnershipReturnUrl(env, url.searchParams.get("brand")) || "partnership";
     }
     await insertOAuthState(env.DB, {
       state,
       sessionIdHash: session.idHash,
       provider,
       environment: runtime.environment,
-      codeVerifierEnc: await encryptSecret(env.TOKEN_ENCRYPTION_KEY, verifier),
+      codeVerifierEnc: pkce.verifier ? await encryptSecret(env.TOKEN_ENCRYPTION_KEY, pkce.verifier) : "",
       returnTo,
       now,
     });
@@ -141,59 +199,61 @@ export async function handleRequest(request: Request, env: AppEnv, fetchImpl: Fe
     authorize.searchParams.set("redirect_uri", runtime.redirectUri);
     authorize.searchParams.set("scope", runtime.scopes);
     authorize.searchParams.set("state", state);
-    authorize.searchParams.set("code_challenge", challenge);
-    authorize.searchParams.set("code_challenge_method", "S256");
+    if (runtime.usePkce) {
+      authorize.searchParams.set("code_challenge", pkce.challenge);
+      authorize.searchParams.set("code_challenge_method", "S256");
+    }
     if (provider === "cnh") {
       authorize.searchParams.set("audience", runtime.audience || "");
       authorize.searchParams.set("connection", runtime.connection || "");
     }
-    logEvent("oauth_start", { provider, environment: runtime.environment });
+    logEvent("oauth_start", { provider, environment: runtime.environment, pkce: runtime.usePkce });
     return wrap(redirectResponse(authorize.toString()));
   }
 
+  const session = await loadSession(env.DB, cookies[SESSION_COOKIE], now);
+
   if (path === "/callback" && request.method === "GET") {
-    if (!configured) return wrap(htmlResponse(renderMessagePage("Unavailable", "Connections are not configured."), 503));
+    if (!session) return redirectResponse("/connect?error=state");
     const error = url.searchParams.get("error");
     const code = url.searchParams.get("code") || "";
     const state = url.searchParams.get("state") || "";
 
     if (!code && !error) {
-      const pending = await getConnection(env.DB, session.idHash, "deere", deereEnv);
+      const pending = await getConnection(env.DB, session.idHash, "deere", deereRuntime(env).environment);
       if (pending?.pending_org_connection) {
         await setPendingOrgConnection(env.DB, pending.id, session.idHash, false, now);
         logEvent("deere_org_connection_return", { provider: "deere" });
-        return wrap(redirectResponse("/connect?notice=connected"));
+        return redirectResponse("/connect?notice=connected");
       }
-      return wrap(
-        htmlResponse(
-          renderMessagePage("Nothing to complete", "This callback did not include a sign-in result. Start again from the connect page."),
-          400,
-        ),
+      return htmlResponse(
+        renderMessagePage("Nothing to complete", "This callback did not include a sign-in result. Start again from the connect page."),
+        400,
       );
     }
 
     if (!state) {
       logEvent("oauth_callback_missing_state", { has_code: Boolean(code), has_error: Boolean(error) });
-      return wrap(redirectResponse("/connect?error=state"));
+      return redirectResponse("/connect?error=state");
     }
 
     const consumed = await consumeOAuthState(env.DB, state, session.idHash, now);
     if (!consumed) {
       logEvent("oauth_state_rejected", {});
-      return wrap(redirectResponse("/connect?error=state"));
+      return redirectResponse("/connect?error=state");
     }
-
     if (error) {
-      logEvent("oauth_denied", { provider: consumed.provider, error: error.slice(0, 40) });
-      return wrap(redirectResponse("/connect?error=denied"));
+      logEvent("oauth_denied", { provider: consumed.provider });
+      return redirectResponse("/connect?error=denied");
     }
-    if (!code) return wrap(redirectResponse("/connect?error=failed"));
+    if (!code) return redirectResponse("/connect?error=failed");
+    if (!providerReady(env, consumed.provider)) return redirectResponse("/connect?error=config");
 
     const runtime = runtimeFor(env, consumed.provider);
-    if (runtime.environment !== consumed.environment) return wrap(redirectResponse("/connect?error=failed"));
+    if (runtime.environment !== consumed.environment) return redirectResponse("/connect?error=failed");
 
     try {
-      const verifier = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, consumed.codeVerifierEnc);
+      const verifier = consumed.codeVerifierEnc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, consumed.codeVerifierEnc) : "";
       const tokens = await exchangeAuthorizationCode(fetchImpl, runtime, code, verifier, now);
       await upsertConnection(env.DB, {
         sessionIdHash: session.idHash,
@@ -214,69 +274,53 @@ export async function handleRequest(request: Request, env: AppEnv, fetchImpl: Fe
           const connectionsUrl = await findDeereConnectionsUrl(env, fetchImpl, runtime, stored);
           if (connectionsUrl) {
             await setPendingOrgConnection(env.DB, stored.id, session.idHash, true, now);
-            return wrap(redirectResponse(connectionsUrl));
+            return redirectResponse(connectionsUrl);
           }
         }
       }
 
-      if (consumed.returnTo && consumed.returnTo !== "/connect" && isAllowedPartnershipUrl(consumed.returnTo)) {
-        return wrap(redirectResponse(consumed.returnTo));
+      if (consumed.returnTo === "partnership") {
+        return redirectResponse("/connect?notice=connected&from=partnership");
       }
-      return wrap(redirectResponse("/connect?notice=connected"));
+      if (consumed.returnTo && consumed.returnTo !== "/connect" && isAllowedPartnershipUrl(consumed.returnTo)) {
+        return redirectResponse(consumed.returnTo);
+      }
+      return redirectResponse("/connect?notice=connected");
     } catch {
       logEvent("oauth_callback_failed", { provider: consumed.provider });
-      return wrap(redirectResponse("/connect?error=failed"));
+      return redirectResponse("/connect?error=failed");
     }
   }
 
   if (path === "/connect/check" && request.method === "GET") {
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    if (!session) return redirectResponse("/connect?error=failed");
     const provider = parseProvider(url.searchParams.get("provider"));
-    if (!provider) return wrap(redirectResponse("/connect?error=failed"));
+    if (!provider || !providerReady(env, provider)) return redirectResponse("/connect?error=config");
     const runtime = runtimeFor(env, provider);
     const connection = await getConnection(env.DB, session.idHash, provider, runtime.environment);
-    const connections = await listConnections(env.DB, session.idHash, { deere: deereEnv, cnh: cnhEnv });
     if (!connection) {
-      return wrap(
-        htmlResponse(
-          renderConnectPage({
-            configured,
-            missing,
-            deereConnected: connections.some((row) => row.provider === "deere"),
-            cnhConnected: connections.some((row) => row.provider === "cnh"),
-            error: "Connect this provider first.",
-          }),
-          400,
-        ),
-      );
+      return htmlResponse(renderConnectPage(await pageModel(env, session, { error: "Connect this provider first." })), 400);
     }
     try {
       const inventory = await readInventory(env, fetchImpl, runtime, connection);
-      return wrap(
-        htmlResponse(
-          renderConnectPage({
-            configured,
-            missing,
-            deereConnected: connections.some((row) => row.provider === "deere"),
-            cnhConnected: connections.some((row) => row.provider === "cnh"),
-            inventory,
-          }),
-        ),
-      );
+      if (inventory.connectionsUrl && connection) {
+        await setPendingOrgConnection(env.DB, connection.id, session.idHash, true, now);
+      }
+      return htmlResponse(renderConnectPage(await pageModel(env, session, { inventory })));
     } catch {
-      return wrap(redirectResponse("/connect?error=failed"));
+      return redirectResponse("/connect?error=failed");
     }
   }
 
   if (path === "/connect/disconnect" && request.method === "POST") {
-    if (!csrfOk(request, env)) return wrap(htmlResponse(renderMessagePage("Blocked", "This disconnect request was rejected."), 403));
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    if (!csrfOk(request)) return htmlResponse(renderMessagePage("Blocked", "This disconnect request was rejected."), 403);
+    if (!session) return redirectResponse("/connect?error=failed");
     const form = await readForm(request);
     const provider = parseProvider(form.get("provider"));
-    if (!provider) return wrap(redirectResponse("/connect?error=failed"));
+    if (!provider) return redirectResponse("/connect?error=failed");
     const runtime = runtimeFor(env, provider);
     const removed = await deleteConnection(env.DB, session.idHash, provider, runtime.environment);
-    if (removed?.refresh_token_enc) {
+    if (removed?.refresh_token_enc && env.TOKEN_ENCRYPTION_KEY) {
       try {
         const refresh = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, removed.refresh_token_enc);
         await revokeRefreshToken(fetchImpl, runtime, refresh);
@@ -285,34 +329,36 @@ export async function handleRequest(request: Request, env: AppEnv, fetchImpl: Fe
       }
     }
     logEvent("disconnected", { provider });
-    return wrap(redirectResponse("/connect?notice=disconnected"));
+    return redirectResponse("/connect?notice=disconnected");
   }
 
   if (path === "/connect/inventory" && request.method === "GET") {
-    if (!configured) return wrap(jsonResponse({ error: "unconfigured" }, 503));
+    if (!session) return jsonResponse({ error: "not_connected" }, 404);
     const provider = parseProvider(url.searchParams.get("provider"));
-    if (!provider) return wrap(jsonResponse({ error: "unknown_provider" }, 400));
+    if (!provider) return jsonResponse({ error: "unknown_provider" }, 400);
+    if (!providerReady(env, provider)) return jsonResponse({ error: "unavailable" }, 503);
     const runtime = runtimeFor(env, provider);
     const connection = await getConnection(env.DB, session.idHash, provider, runtime.environment);
-    if (!connection) return wrap(jsonResponse({ error: "not_connected" }, 404));
+    if (!connection) return jsonResponse({ error: "not_connected" }, 404);
     try {
       const inventory = await readInventory(env, fetchImpl, runtime, connection);
-      return wrap(
-        jsonResponse({
-          provider,
-          organizationCount: inventory.organizationCount,
-          fieldCount: inventory.fieldCount,
-          organizations: inventory.organizations.slice(0, 8),
-          fields: inventory.fields.slice(0, 8),
-          notes: inventory.notes,
-        }),
-      );
+      return jsonResponse({
+        provider,
+        organizationCount: inventory.organizationCount,
+        organizationCountPartial: inventory.organizationCountPartial,
+        fieldCount: inventory.fieldCount,
+        fieldCountPartial: inventory.fieldCountPartial,
+        organizations: inventory.organizations.slice(0, 8),
+        fields: inventory.fields.slice(0, 8),
+        notes: inventory.notes,
+        connectionsUrl: inventory.connectionsUrl || null,
+      });
     } catch {
-      return wrap(jsonResponse({ error: "read_failed" }, 502));
+      return jsonResponse({ error: "read_failed" }, 502);
     }
   }
 
-  return wrap(htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404));
+  return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
 }
 
 export default {
@@ -323,5 +369,8 @@ export default {
       logEvent("unhandled_error", { name: error instanceof Error ? error.name : "error" });
       return htmlResponse(renderMessagePage("Unavailable", "The connect service could not complete this request."), 500);
     }
+  },
+  async scheduled(_event: ScheduledEvent, env: Env): Promise<void> {
+    await cleanupExpired(env as AppEnv);
   },
 };

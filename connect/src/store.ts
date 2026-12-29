@@ -2,28 +2,39 @@ import { SESSION_TTL_MS, STATE_TTL_MS } from "./config";
 import { randomToken, sha256Hex } from "./crypto";
 import type { ConnectionRow, ProviderId, SessionRecord } from "./types";
 
-export async function loadOrCreateSession(
+export async function loadSession(
   db: D1Database,
   rawCookie: string | undefined,
   now: number,
-): Promise<{ session: SessionRecord; setCookie: boolean }> {
-  if (rawCookie) {
-    const idHash = await sha256Hex(rawCookie);
-    const row = await db
-      .prepare("SELECT id_hash, expires_at FROM sessions WHERE id_hash = ?")
-      .bind(idHash)
-      .first<{ id_hash: string; expires_at: number }>();
-    if (row && row.expires_at > now) {
-      return { session: { idHash, rawId: rawCookie }, setCookie: false };
-    }
-  }
+): Promise<SessionRecord | null> {
+  if (!rawCookie) return null;
+  const idHash = await sha256Hex(rawCookie);
+  const row = await db
+    .prepare("SELECT id_hash, expires_at FROM sessions WHERE id_hash = ?")
+    .bind(idHash)
+    .first<{ id_hash: string; expires_at: number }>();
+  if (row && row.expires_at > now) return { idHash, rawId: rawCookie };
+  return null;
+}
+
+export async function createSession(db: D1Database, now: number): Promise<SessionRecord> {
   const rawId = randomToken(32);
   const idHash = await sha256Hex(rawId);
   await db
     .prepare("INSERT INTO sessions (id_hash, created_at, expires_at) VALUES (?, ?, ?)")
     .bind(idHash, now, now + SESSION_TTL_MS)
     .run();
-  return { session: { idHash, rawId }, setCookie: true };
+  return { idHash, rawId };
+}
+
+export async function loadOrCreateSession(
+  db: D1Database,
+  rawCookie: string | undefined,
+  now: number,
+): Promise<{ session: SessionRecord; setCookie: boolean }> {
+  const existing = await loadSession(db, rawCookie, now);
+  if (existing) return { session: existing, setCookie: false };
+  return { session: await createSession(db, now), setCookie: true };
 }
 
 export async function insertOAuthState(
@@ -266,4 +277,31 @@ export async function releaseRefreshLock(db: D1Database, connectionId: string, o
     )
     .bind(connectionId, owner)
     .run();
+}
+
+export async function listExpiredConnections(db: D1Database, now: number): Promise<ConnectionRow[]> {
+  const rows = await db
+    .prepare(
+      `SELECT c.id, c.session_id_hash, c.provider, c.environment, c.access_token_enc, c.refresh_token_enc, c.token_expires_at,
+              c.scope, c.pending_org_connection, c.org_connect_started_at, c.refresh_lock_until, c.refresh_lock_owner
+       FROM connections c
+       INNER JOIN sessions s ON s.id_hash = c.session_id_hash
+       WHERE s.expires_at <= ?`,
+    )
+    .bind(now)
+    .all<ConnectionRow>();
+  return rows.results || [];
+}
+
+export async function deleteExpiredData(db: D1Database, now: number): Promise<{ sessions: number; states: number }> {
+  await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)").bind(now, now - STATE_TTL_MS).run();
+  await db
+    .prepare(
+      `DELETE FROM connections WHERE session_id_hash IN (SELECT id_hash FROM sessions WHERE expires_at <= ?)`,
+    )
+    .bind(now)
+    .run();
+  const sessions = await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now).run();
+  const leftoverStates = await db.prepare("SELECT COUNT(*) AS n FROM oauth_states WHERE expires_at <= ?").bind(now).first<{ n: number }>();
+  return { sessions: sessions.meta.changes || 0, states: leftoverStates?.n || 0 };
 }

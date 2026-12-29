@@ -4,41 +4,61 @@ var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
 var STATE_TTL_MS = 10 * 60 * 1e3;
 var REFRESH_SKEW_MS = 5 * 60 * 1e3;
 var REFRESH_LOCK_MS = 20 * 1e3;
-var MAX_PAGES = 25;
+var MAX_PAGES = 8;
+var MAX_SUBREQUESTS = 40;
 var DEERE_SCOPES = "org1 ag1 offline_access";
 var PARTNERSHIP_PORTALS = {
-  caseih: { production: "https://fieldops.caseih.com", staging: "https://mkt.fieldops.caseih.com" },
-  newholland: { production: "https://fieldops.newholland.com", staging: "https://mkt.fieldops.newholland.com" },
-  steyr: { production: "https://fieldops.steyr-traktoren.com", staging: "https://mkt.fieldops.steyr-traktoren.com" }
+  caseih: { production: "https://fieldops.caseih.com", staging: "https://mkt.fieldops.caseih.com", label: "Case IH FieldOps" },
+  newholland: {
+    production: "https://fieldops.newholland.com",
+    staging: "https://mkt.fieldops.newholland.com",
+    label: "New Holland FieldOps"
+  },
+  steyr: {
+    production: "https://fieldops.steyr-traktoren.com",
+    staging: "https://mkt.fieldops.steyr-traktoren.com",
+    label: "Steyr FieldOps"
+  }
 };
-function missingSecrets(env) {
-  const missing = [];
-  if (!env.TOKEN_ENCRYPTION_KEY?.trim()) missing.push("TOKEN_ENCRYPTION_KEY");
-  if (!env.DEERE_CLIENT_SECRET?.trim()) missing.push("DEERE_CLIENT_SECRET");
-  if (!env.CNH_CLIENT_SECRET?.trim()) missing.push("CNH_CLIENT_SECRET");
-  if (!env.CNH_SUBSCRIPTION_KEY?.trim()) missing.push("CNH_SUBSCRIPTION_KEY");
-  if (!env.DEERE_CLIENT_ID?.trim()) missing.push("DEERE_CLIENT_ID");
-  if (!env.CNH_CLIENT_ID?.trim()) missing.push("CNH_CLIENT_ID");
-  if (!env.PUBLIC_ORIGIN?.trim()) missing.push("PUBLIC_ORIGIN");
-  if (!env.REDIRECT_URI?.trim()) missing.push("REDIRECT_URI");
-  if (!env.DB) missing.push("DB");
-  return missing;
+function globalReady(env) {
+  return Boolean(env.DB && env.TOKEN_ENCRYPTION_KEY?.trim() && env.PUBLIC_ORIGIN?.trim() && env.REDIRECT_URI?.trim());
+}
+function deereReady(env) {
+  return globalReady(env) && Boolean(env.DEERE_CLIENT_ID?.trim() && env.DEERE_CLIENT_SECRET?.trim());
+}
+function cnhReady(env) {
+  return globalReady(env) && Boolean(env.CNH_CLIENT_ID?.trim() && env.CNH_CLIENT_SECRET?.trim() && env.CNH_SUBSCRIPTION_KEY?.trim());
+}
+function providerReady(env, provider) {
+  return provider === "deere" ? deereReady(env) : cnhReady(env);
+}
+function mockEnabled(env) {
+  return (env.MOCK_PROVIDERS || "").trim() === "1";
+}
+function cnhUsesPkce(env) {
+  return (env.CNH_USE_PKCE || "").trim() === "1";
+}
+function mockOrigin(env) {
+  return env.PUBLIC_ORIGIN.replace(/\/$/, "");
 }
 function deereRuntime(env) {
   const environment = env.DEERE_ENVIRONMENT === "sandbox" ? "sandbox" : "production";
   const apiHost = environment === "sandbox" ? "sandboxapi.deere.com" : "partnerapi.deere.com";
+  const mock = mockEnabled(env);
+  const origin = mockOrigin(env);
   return {
     id: "deere",
     environment,
     clientId: env.DEERE_CLIENT_ID,
     clientSecret: env.DEERE_CLIENT_SECRET,
-    authorizeUrl: "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/authorize",
-    tokenUrl: "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/token",
-    revokeUrl: "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/revoke",
-    apiBase: `https://${apiHost}/platform`,
-    apiHost,
+    authorizeUrl: mock ? `${origin}/connect/mock/deere/authorize` : "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/authorize",
+    tokenUrl: mock ? `${origin}/connect/mock/deere/token` : "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/token",
+    revokeUrl: mock ? `${origin}/connect/mock/deere/revoke` : "https://signin.johndeere.com/oauth2/aus78tnlaysMraFhC1t7/v1/revoke",
+    apiBase: mock ? `${origin}/connect/mock/deere/platform` : `https://${apiHost}/platform`,
+    apiHost: mock ? new URL(origin).hostname : apiHost,
     redirectUri: env.REDIRECT_URI,
-    scopes: DEERE_SCOPES
+    scopes: DEERE_SCOPES,
+    usePkce: true
   };
 }
 function cnhRuntime(env) {
@@ -46,18 +66,21 @@ function cnhRuntime(env) {
   const identity = environment === "staging" ? "https://stg.identity.cnhind.com" : "https://identity.cnhind.com";
   const apiHost = environment === "staging" ? "stg.api-data.cnh.com" : "api-data.cnh.com";
   const defaultConnection = environment === "staging" ? "STG-ADFS-CONN" : "PROD-ADFS-CONN";
+  const mock = mockEnabled(env);
+  const origin = mockOrigin(env);
   return {
     id: "cnh",
     environment,
     clientId: env.CNH_CLIENT_ID,
     clientSecret: env.CNH_CLIENT_SECRET,
-    authorizeUrl: `${identity}/authorize`,
-    tokenUrl: `${identity}/oauth/token`,
-    revokeUrl: `${identity}/oauth/revoke`,
-    apiBase: `https://${apiHost}/v1`,
-    apiHost,
+    authorizeUrl: mock ? `${origin}/connect/mock/cnh/authorize` : `${identity}/authorize`,
+    tokenUrl: mock ? `${origin}/connect/mock/cnh/token` : `${identity}/oauth/token`,
+    revokeUrl: mock ? `${origin}/connect/mock/cnh/revoke` : `${identity}/oauth/revoke`,
+    apiBase: mock ? `${origin}/connect/mock/cnh/v1` : `https://${apiHost}/v1`,
+    apiHost: mock ? new URL(origin).hostname : apiHost,
     redirectUri: env.REDIRECT_URI,
     scopes: "offline_access",
+    usePkce: cnhUsesPkce(env),
     audience: environment === "staging" ? "https://sandbox.api-data.cnh.com/" : "https://api-data.cnh.com/",
     connection: env.CNH_CONNECTION?.trim() || defaultConnection,
     subscriptionKey: env.CNH_SUBSCRIPTION_KEY
@@ -76,13 +99,21 @@ function partnershipReturnUrl(env, brand) {
   if (!entry) return null;
   return env.CNH_ENVIRONMENT === "staging" ? entry.staging : entry.production;
 }
+function partnershipLinks(env) {
+  const staging = env.CNH_ENVIRONMENT === "staging";
+  return Object.values(PARTNERSHIP_PORTALS).map((entry) => ({
+    label: entry.label,
+    href: staging ? entry.staging : entry.production
+  }));
+}
 function isAllowedPartnershipUrl(url) {
-  return Object.values(PARTNERSHIP_PORTALS).some(
-    (entry) => url === entry.production || url === entry.staging
-  );
+  return Object.values(PARTNERSHIP_PORTALS).some((entry) => url === entry.production || url === entry.staging);
 }
 function cookieSecure(origin) {
   return origin.startsWith("https://");
+}
+function isHandledPath(path) {
+  return path === "/connect" || path === "/connect/health" || path === "/connect/start" || path === "/connect/check" || path === "/connect/disconnect" || path === "/connect/inventory" || path === "/callback" || path.startsWith("/connect/mock/");
 }
 
 // src/crypto.ts
@@ -158,7 +189,7 @@ function htmlResponse(body, status = 200, extraHeaders) {
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "text/html; charset=utf-8");
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("X-Frame-Options", "DENY");
   return new Response(body, { status, headers });
@@ -167,14 +198,14 @@ function jsonResponse(data, status = 200, extraHeaders) {
   const headers = new Headers(extraHeaders);
   headers.set("Content-Type", "application/json; charset=utf-8");
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   return new Response(JSON.stringify(data), { status, headers });
 }
 function redirectResponse(location, extraHeaders) {
   const headers = new Headers(extraHeaders);
   headers.set("Location", location);
   headers.set("Cache-Control", "no-store");
-  headers.set("Referrer-Policy", "no-referrer");
+  headers.set("Referrer-Policy", "same-origin");
   return new Response(null, { status: 303, headers });
 }
 function parseCookies(header) {
@@ -210,29 +241,95 @@ function safePath(pathname) {
   if (pathname.length > 1 && pathname.endsWith("/")) return pathname.slice(0, -1);
   return pathname;
 }
+function csrfOk(request) {
+  const requestOrigin = new URL(request.url).origin;
+  const origin = request.headers.get("Origin");
+  if (origin && origin !== "null") return origin === requestOrigin;
+  return request.headers.get("Sec-Fetch-Site") === "same-origin";
+}
+
+// src/mock.ts
+async function handleMockProvider(request) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/$/, "");
+  if (path.endsWith("/authorize") && request.method === "GET") {
+    const redirectUri = url.searchParams.get("redirect_uri") || "";
+    const state = url.searchParams.get("state") || "";
+    const target = new URL(redirectUri);
+    target.searchParams.set("code", "mock-code");
+    target.searchParams.set("state", state);
+    return htmlResponse(`<!DOCTYPE html><html><body>
+      <h1>Mock provider consent</h1>
+      <p>This local mock stands in for the real provider.</p>
+      <p><a href="${target.toString()}">Approve read access</a></p>
+    </body></html>`);
+  }
+  if ((path.endsWith("/token") || path.endsWith("/revoke")) && request.method === "POST") {
+    if (path.endsWith("/revoke")) return jsonResponse({ revoked: true });
+    return jsonResponse({
+      access_token: "mock-access",
+      refresh_token: "mock-refresh",
+      expires_in: 3600,
+      token_type: "Bearer"
+    });
+  }
+  if (path.includes("/platform/organizations") && path.endsWith("/fields")) {
+    return jsonResponse({
+      total: 2,
+      values: [
+        { id: "f1", name: "North field" },
+        { id: "f2", name: "South field" }
+      ],
+      links: []
+    });
+  }
+  if (path.endsWith("/platform/organizations")) {
+    return jsonResponse({
+      total: 1,
+      values: [{ id: "11", name: "Mill Org", links: [{ rel: "manage_connections", uri: "https://connections.deere.com/x" }] }],
+      links: []
+    });
+  }
+  if (path.endsWith("/v1/companies")) {
+    return jsonResponse({ companies: [{ id: "ACC1", name: "Grower Co" }] });
+  }
+  if (path.includes("/v1/companies/") && path.endsWith("/overview")) {
+    return jsonResponse({
+      companyId: "ACC1",
+      companyName: "Grower Co",
+      growers: [{ id: "g1", name: "Grower", farms: [{ id: "farm1", name: "Farm", fields: [{ id: "fld1", name: "Plot 9" }] }] }]
+    });
+  }
+  return jsonResponse({ error: "mock_not_found" }, 404);
+}
 
 // src/pages.ts
-function listBlock(title, count, items) {
+function listBlock(title, count, partial, items) {
   const rows = items.map((item) => `<li><span>${escapeHtml(item.name)}</span><code>${escapeHtml(item.id)}</code></li>`).join("");
-  return `<section class="panel"><h3>${escapeHtml(title)} <strong>${count}</strong></h3>${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">None returned.</p>`}</section>`;
+  const label = partial ? `${count}+` : String(count);
+  return `<section class="panel"><h3>${escapeHtml(title)} <strong>${escapeHtml(label)}</strong>${partial ? ` <span class="muted">partial</span>` : ""}</h3>${rows ? `<ul class="list">${rows}</ul>` : `<p class="muted">None returned.</p>`}</section>`;
 }
 function renderConnectPage(model) {
-  const status = model.configured ? `<p class="ok">This page can start a read-only connection.</p>` : `<p class="warn">Connections are unavailable until required secrets are configured.</p>`;
   const notice = model.notice ? `<p class="ok">${escapeHtml(model.notice)}</p>` : "";
   const error = model.error ? `<p class="warn">${escapeHtml(model.error)}</p>` : "";
   const inventory = model.inventory ? `${listBlock(
     model.inventory.provider === "deere" ? "Organizations" : "Companies",
     model.inventory.organizationCount,
+    model.inventory.organizationCountPartial,
     model.inventory.organizations.slice(0, 8)
-  )}${listBlock("Fields", model.inventory.fieldCount, model.inventory.fields.slice(0, 8))}
-      ${model.inventory.notes.map((note) => `<p class="muted">${escapeHtml(note)}</p>`).join("")}` : "";
-  const providerCard = (id, title, connected, blurb) => `
-    <article class="card">
+  )}${listBlock("Fields", model.inventory.fieldCount, model.inventory.fieldCountPartial, model.inventory.fields.slice(0, 8))}
+      ${model.inventory.notes.map((note) => `<p class="muted">${escapeHtml(note)}</p>`).join("")}
+      ${model.inventory.connectionsUrl ? `<p><a class="btn" href="${escapeHtml(model.inventory.connectionsUrl)}">Finish John Deere organization access</a></p>` : ""}` : "";
+  const returns = model.returnLinks && model.returnLinks.length ? `<section class="panel"><h3>Return to FieldOps</h3><p class="muted">CNH does not say which brand portal started this visit. Choose the portal you came from.</p><div class="actions">${model.returnLinks.map((link) => `<a class="btn secondary" href="${escapeHtml(link.href)}">${escapeHtml(link.label)}</a>`).join("")}</div></section>` : "";
+  const providerCard = (id, title, ready, connected, blurb) => {
+    const start = `/connect/start?provider=${id}${id === "cnh" && model.partnership ? "&from=partnership" : ""}`;
+    return `
+    <article class="card${model.focusProvider === id ? " focus" : ""}">
       <h2>${escapeHtml(title)}</h2>
       <p>${escapeHtml(blurb)}</p>
-      <p class="status">${connected ? "Connected in this browser" : "Not connected"}</p>
+      <p class="status">${connected ? "Connected in this browser" : ready ? "Not connected" : "This provider is not available yet"}</p>
       <div class="actions">
-        <a class="btn" href="/connect/start?provider=${id}${id === "cnh" && model.partnershipBrand ? `&from=partnership&brand=${encodeURIComponent(model.partnershipBrand)}` : ""}">${connected ? "Reconnect" : "Connect"}</a>
+        ${ready ? `<a class="btn" href="${start}">${connected ? "Reconnect" : "Connect"}</a>` : ""}
         ${connected ? `<a class="btn secondary" href="/connect/check?provider=${id}">Read fields</a>
                <form method="post" action="/connect/disconnect">
                  <input type="hidden" name="provider" value="${id}">
@@ -240,6 +337,7 @@ function renderConnectPage(model) {
                </form>` : ""}
       </div>
     </article>`;
+  };
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -258,6 +356,7 @@ function renderConnectPage(model) {
     .muted, .status { color: var(--muted); }
     .grid { display:grid; gap:16px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
     .card, .panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
+    .card.focus { outline: 2px solid var(--green); }
     .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top: 16px; }
     .btn { appearance:none; border:0; background:var(--green); color:var(--green-ink); text-decoration:none; padding:10px 14px; border-radius: 999px; font-weight:600; cursor:pointer; }
     .btn.secondary { background:#e7efe4; color:var(--ink); }
@@ -276,13 +375,14 @@ function renderConnectPage(model) {
       <div class="brand">CANEOS</div>
       <h1>Connect a farm account</h1>
       <p>A sugar mill can connect a John Deere Operations Center or CNH FieldOps account so CaneOS can read organization or company names and field names. Access is read-only.</p>
-      ${status}${notice}${error}
+      ${notice}${error}
     </header>
     <div class="grid">
-      ${providerCard("deere", "John Deere Operations Center", model.deereConnected, "Sign in with John Deere and choose which organizations CaneOS may read.")}
-      ${providerCard("cnh", "CNH FieldOps", model.cnhConnected, "Sign in with a FieldOps grower account. CaneOS reads companies and fields only.")}
+      ${providerCard("deere", "John Deere Operations Center", model.deereReady, model.deereConnected, "Sign in with John Deere and choose which organizations CaneOS may read.")}
+      ${providerCard("cnh", "CNH FieldOps", model.cnhReady, model.cnhConnected, "Sign in with a FieldOps grower account. CaneOS reads companies and fields only.")}
     </div>
     ${inventory}
+    ${returns}
     <footer>
       CaneOS stores connection tokens on the server for this browser session. Disconnect deletes those stored tokens. This page only reads organization, company, and field names.
     </footer>
@@ -315,18 +415,23 @@ function renderMessagePage(title, message) {
 }
 
 // src/store.ts
-async function loadOrCreateSession(db, rawCookie, now) {
-  if (rawCookie) {
-    const idHash2 = await sha256Hex(rawCookie);
-    const row = await db.prepare("SELECT id_hash, expires_at FROM sessions WHERE id_hash = ?").bind(idHash2).first();
-    if (row && row.expires_at > now) {
-      return { session: { idHash: idHash2, rawId: rawCookie }, setCookie: false };
-    }
-  }
+async function loadSession(db, rawCookie, now) {
+  if (!rawCookie) return null;
+  const idHash = await sha256Hex(rawCookie);
+  const row = await db.prepare("SELECT id_hash, expires_at FROM sessions WHERE id_hash = ?").bind(idHash).first();
+  if (row && row.expires_at > now) return { idHash, rawId: rawCookie };
+  return null;
+}
+async function createSession(db, now) {
   const rawId = randomToken(32);
   const idHash = await sha256Hex(rawId);
   await db.prepare("INSERT INTO sessions (id_hash, created_at, expires_at) VALUES (?, ?, ?)").bind(idHash, now, now + SESSION_TTL_MS).run();
-  return { session: { idHash, rawId }, setCookie: true };
+  return { idHash, rawId };
+}
+async function loadOrCreateSession(db, rawCookie, now) {
+  const existing = await loadSession(db, rawCookie, now);
+  if (existing) return { session: existing, setCookie: false };
+  return { session: await createSession(db, now), setCookie: true };
 }
 async function insertOAuthState(db, input) {
   const stateHash = await sha256Hex(input.state);
@@ -450,9 +555,28 @@ async function releaseRefreshLock(db, connectionId, owner) {
     "UPDATE connections SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE id = ? AND refresh_lock_owner = ?"
   ).bind(connectionId, owner).run();
 }
+async function listExpiredConnections(db, now) {
+  const rows = await db.prepare(
+    `SELECT c.id, c.session_id_hash, c.provider, c.environment, c.access_token_enc, c.refresh_token_enc, c.token_expires_at,
+              c.scope, c.pending_org_connection, c.org_connect_started_at, c.refresh_lock_until, c.refresh_lock_owner
+       FROM connections c
+       INNER JOIN sessions s ON s.id_hash = c.session_id_hash
+       WHERE s.expires_at <= ?`
+  ).bind(now).all();
+  return rows.results || [];
+}
+async function deleteExpiredData(db, now) {
+  await db.prepare("DELETE FROM oauth_states WHERE expires_at <= ? OR (consumed_at IS NOT NULL AND consumed_at <= ?)").bind(now, now - STATE_TTL_MS).run();
+  await db.prepare(
+    `DELETE FROM connections WHERE session_id_hash IN (SELECT id_hash FROM sessions WHERE expires_at <= ?)`
+  ).bind(now).run();
+  const sessions = await db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now).run();
+  const leftoverStates = await db.prepare("SELECT COUNT(*) AS n FROM oauth_states WHERE expires_at <= ?").bind(now).first();
+  return { sessions: sessions.meta.changes || 0, states: leftoverStates?.n || 0 };
+}
 
 // src/providers.ts
-var OAUTH_PATHS = /* @__PURE__ */ new Set(["/oauth2/aus78tnlaysMraFhC1t7/v1/token", "/oauth2/aus78tnlaysMraFhC1t7/v1/revoke", "/oauth/token", "/oauth/revoke"]);
+var OAUTH_SUFFIXES = ["/token", "/revoke", "/oauth/token", "/oauth/revoke", "/v1/token", "/v1/revoke"];
 var ProviderError = class extends Error {
   status;
   constructor(message, status = 502) {
@@ -463,13 +587,15 @@ var ProviderError = class extends Error {
 function assertReadOnlyApiCall(method, url) {
   const parsed = new URL(url);
   const upper = method.toUpperCase();
-  if (OAUTH_PATHS.has(parsed.pathname) && upper === "POST") return;
-  if (upper !== "GET") {
-    throw new ProviderError(`write_blocked:${upper}`, 405);
-  }
+  if (upper === "POST" && OAUTH_SUFFIXES.some((suffix) => parsed.pathname.endsWith(suffix))) return;
+  if (upper !== "GET") throw new ProviderError(`write_blocked:${upper}`, 405);
 }
-async function providerFetch(fetchImpl, method, url, init = {}) {
+async function providerFetch(fetchImpl, method, url, init = {}, budget) {
   assertReadOnlyApiCall(method, url);
+  if (budget) {
+    if (budget.remaining <= 0) throw new ProviderError("subrequest_budget", 503);
+    budget.remaining -= 1;
+  }
   return fetchImpl(url, { ...init, method: method.toUpperCase() });
 }
 function tokenExpiry(expiresIn, now) {
@@ -483,9 +609,9 @@ async function exchangeAuthorizationCode(fetchImpl, runtime, code, verifier, now
     code,
     redirect_uri: runtime.redirectUri,
     client_id: runtime.clientId,
-    client_secret: runtime.clientSecret,
-    code_verifier: verifier
+    client_secret: runtime.clientSecret
   });
+  if (runtime.usePkce) body.set("code_verifier", verifier);
   const response = await providerFetch(fetchImpl, "POST", runtime.tokenUrl, {
     headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
     body
@@ -555,9 +681,9 @@ async function getValidAccessToken(env, fetchImpl, runtime, connection, now) {
   const access = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, connection.access_token_enc);
   const expiresSoon = connection.token_expires_at !== null && now >= connection.token_expires_at - REFRESH_SKEW_MS;
   if (!expiresSoon) return access;
-  return refreshConnection(env, fetchImpl, runtime, connection, now);
+  return refreshConnection(env, fetchImpl, runtime, connection, now, false);
 }
-async function refreshConnection(env, fetchImpl, runtime, connection, now) {
+async function refreshConnection(env, fetchImpl, runtime, connection, now, force = false) {
   const owner = randomToken(8);
   const locked = await acquireRefreshLock(env.DB, connection.id, owner, now, now + REFRESH_LOCK_MS);
   if (!locked) {
@@ -576,7 +702,7 @@ async function refreshConnection(env, fetchImpl, runtime, connection, now) {
   try {
     const current = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
     if (!current) throw new ProviderError("not_connected", 401);
-    if (current.token_expires_at !== null && Date.now() < current.token_expires_at - REFRESH_SKEW_MS) {
+    if (!force && current.token_expires_at !== null && Date.now() < current.token_expires_at - REFRESH_SKEW_MS) {
       return decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.access_token_enc);
     }
     const refresh = current.refresh_token_enc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, current.refresh_token_enc) : "";
@@ -591,7 +717,7 @@ async function refreshConnection(env, fetchImpl, runtime, connection, now) {
       tokens.expiresAt,
       Date.now()
     );
-    logEvent("token_refreshed", { provider: runtime.id, rotated: tokens.refreshToken !== refresh });
+    logEvent("token_refreshed", { provider: runtime.id, rotated: tokens.refreshToken !== refresh, forced: force });
     return tokens.accessToken;
   } finally {
     await releaseRefreshLock(env.DB, connection.id, owner);
@@ -610,16 +736,16 @@ function apiHeaders(runtime, accessToken) {
     "Ocp-Apim-Subscription-Key": runtime.subscriptionKey || ""
   };
 }
-async function apiGetJson(env, fetchImpl, runtime, connection, url) {
+async function apiGetJson(env, fetchImpl, runtime, connection, url, budget) {
   const parsed = new URL(url, runtime.apiBase);
   if (parsed.hostname !== runtime.apiHost) throw new ProviderError("blocked_host", 400);
   let access = await getValidAccessToken(env, fetchImpl, runtime, connection, Date.now());
-  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) });
+  let response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
   if (response.status === 401) {
     const latest = await getConnection(env.DB, connection.session_id_hash, connection.provider, connection.environment);
     if (!latest) throw new ProviderError("not_connected", 401);
-    access = await refreshConnection(env, fetchImpl, runtime, latest, Date.now());
-    response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) });
+    access = await refreshConnection(env, fetchImpl, runtime, latest, Date.now(), true);
+    response = await providerFetch(fetchImpl, "GET", parsed.toString(), { headers: apiHeaders(runtime, access) }, budget);
   }
   if (!response.ok) {
     logEvent("provider_read_failed", { provider: runtime.id, status: response.status });
@@ -642,20 +768,23 @@ function nextDeerePage(body, apiHost) {
   }
   return null;
 }
-async function deereCollect(env, fetchImpl, runtime, connection, startUrl) {
+async function deereCollect(env, fetchImpl, runtime, connection, startUrl, budget) {
   const items = [];
   let url = startUrl;
   let pages = 0;
-  while (url && pages < MAX_PAGES) {
-    const body = await apiGetJson(env, fetchImpl, runtime, connection, url);
-    const values = Array.isArray(body.values) ? body.values : [];
-    for (const value of values) {
+  let total = null;
+  while (url && pages < MAX_PAGES && budget.remaining > 0) {
+    const body = await apiGetJson(env, fetchImpl, runtime, connection, url, budget);
+    if (!Array.isArray(body.values)) throw new ProviderError("unrecognized_shape", 502);
+    if (total === null && Number.isFinite(Number(body.total))) total = Number(body.total);
+    for (const value of body.values) {
       if (value && typeof value === "object") items.push(value);
     }
     url = nextDeerePage(body, runtime.apiHost);
     pages += 1;
   }
-  return items;
+  const partial = Boolean(url) || total !== null && items.length < total;
+  return { items, total, partial };
 }
 function orgNeedsConnection(org) {
   const links = Array.isArray(org.links) ? org.links : [];
@@ -677,14 +806,9 @@ function deereConnectionsRedirect(connectionsUri, redirectUri) {
   }
 }
 async function findDeereConnectionsUrl(env, fetchImpl, runtime, connection) {
-  const orgs = await deereCollect(
-    env,
-    fetchImpl,
-    runtime,
-    connection,
-    `${runtime.apiBase}/organizations?itemLimit=100`
-  );
-  for (const org of orgs) {
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
+  for (const org of orgs.items) {
     const uri = orgNeedsConnection(org);
     if (uri) return deereConnectionsRedirect(uri, runtime.redirectUri);
   }
@@ -696,160 +820,125 @@ function named(id, name) {
   return { id: safeId, name: String(name || safeId) };
 }
 async function readDeereInventory(env, fetchImpl, runtime, connection) {
-  const orgs = await deereCollect(
-    env,
-    fetchImpl,
-    runtime,
-    connection,
-    `${runtime.apiBase}/organizations?itemLimit=100`
-  );
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const orgs = await deereCollect(env, fetchImpl, runtime, connection, `${runtime.apiBase}/organizations?itemLimit=100`, budget);
   const organizations = [];
   const fields = [];
   const notes = [];
-  for (const org of orgs) {
+  let fieldTotal = 0;
+  let fieldPartial = orgs.partial;
+  let connectionsUrl = null;
+  for (const org of orgs.items) {
     const item = named(org.id, org.name);
     if (item) organizations.push(item);
-    if (orgNeedsConnection(org)) {
+    const pendingUri = orgNeedsConnection(org);
+    if (pendingUri) {
       notes.push(`Organization ${item?.name || "unknown"} still needs Operations Center access.`);
+      if (!connectionsUrl) connectionsUrl = deereConnectionsRedirect(pendingUri, runtime.redirectUri);
       continue;
     }
     if (!item) continue;
+    if (budget.remaining <= 0) {
+      fieldPartial = true;
+      notes.push("Field listing stopped to stay within the request limit.");
+      break;
+    }
     const orgFields = await deereCollect(
       env,
       fetchImpl,
       runtime,
       connection,
-      `${runtime.apiBase}/organizations/${encodeURIComponent(item.id)}/fields?itemLimit=100`
+      `${runtime.apiBase}/organizations/${encodeURIComponent(item.id)}/fields?itemLimit=100`,
+      budget
     );
-    for (const field of orgFields) {
+    fieldTotal += orgFields.total ?? orgFields.items.length;
+    if (orgFields.partial) fieldPartial = true;
+    for (const field of orgFields.items) {
       const fieldItem = named(field.id, field.name);
       if (fieldItem) fields.push(fieldItem);
     }
   }
+  if (orgs.partial) notes.push("Organization count is partial.");
+  if (fieldPartial) notes.push("Field count is partial.");
   return {
     provider: "deere",
     organizations,
-    organizationCount: organizations.length,
+    organizationCount: orgs.total ?? organizations.length,
+    organizationCountPartial: orgs.partial,
     fields,
-    fieldCount: fields.length,
-    notes
+    fieldCount: fieldPartial ? fields.length : fieldTotal || fields.length,
+    fieldCountPartial: fieldPartial,
+    notes,
+    connectionsUrl
   };
 }
-function cnhItems(body, key) {
-  if (Array.isArray(body)) return body.filter((item) => item && typeof item === "object");
-  if (body && typeof body === "object") {
-    const record = body;
-    const list = record[key] ?? record.items ?? record.values ?? record.data;
-    if (Array.isArray(list)) return list.filter((item) => item && typeof item === "object");
+function requireArray(body, key) {
+  if (!body || typeof body !== "object" || !Array.isArray(body[key])) {
+    throw new ProviderError("unrecognized_shape", 502);
   }
-  return [];
+  return body[key].filter(
+    (item) => item && typeof item === "object"
+  );
 }
-function cnhNextPage(body, currentPage) {
-  if (!body || typeof body !== "object") return null;
-  const record = body;
-  const pagination = record.pagination || record.page || record.metadata;
-  const totalPages = Number(pagination?.totalPageCount ?? record.totalPageCount);
-  if (Number.isFinite(totalPages) && currentPage < totalPages) return currentPage + 1;
-  const links = Array.isArray(record.links) ? record.links : [];
-  for (const link of links) {
-    if (link && typeof link === "object" && String(link.rel).toLowerCase() === "next") {
-      return currentPage + 1;
+function fieldsFromOverview(overview) {
+  if (!overview || typeof overview !== "object" || !Array.isArray(overview.growers)) {
+    throw new ProviderError("unrecognized_shape", 502);
+  }
+  const fields = [];
+  for (const grower of overview.growers) {
+    if (!grower || typeof grower !== "object" || !Array.isArray(grower.farms)) {
+      throw new ProviderError("unrecognized_shape", 502);
+    }
+    for (const farm of grower.farms) {
+      if (!farm || typeof farm !== "object" || !Array.isArray(farm.fields)) {
+        throw new ProviderError("unrecognized_shape", 502);
+      }
+      for (const field of farm.fields) {
+        if (!field || typeof field !== "object") throw new ProviderError("unrecognized_shape", 502);
+        const item = named(field.id, field.name);
+        if (item) fields.push(item);
+      }
     }
   }
-  return null;
-}
-async function cnhCollect(env, fetchImpl, runtime, connection, path, key) {
-  const items = [];
-  let page = 1;
-  for (let i = 0; i < MAX_PAGES; i += 1) {
-    const url = new URL(`${runtime.apiBase}${path}`);
-    url.searchParams.set("pageNumber", String(page));
-    url.searchParams.set("pageSize", "100");
-    const body = await apiGetJson(env, fetchImpl, runtime, connection, url.toString());
-    const batch = cnhItems(body, key);
-    items.push(...batch);
-    const next = cnhNextPage(body, page);
-    if (!next || batch.length === 0) break;
-    page = next;
-  }
-  return items;
+  return fields;
 }
 async function readCnhInventory(env, fetchImpl, runtime, connection) {
-  const companies = await cnhCollect(env, fetchImpl, runtime, connection, "/companies", "companies");
+  const budget = { remaining: MAX_SUBREQUESTS };
+  const companiesBody = await apiGetJson(env, fetchImpl, runtime, connection, `${runtime.apiBase}/companies`, budget);
+  const companies = requireArray(companiesBody, "companies");
   const organizations = [];
   const fields = [];
+  const notes = [];
+  let partial = false;
   for (const company of companies) {
-    const item = named(company.id ?? company.companyId, company.name ?? company.companyName);
-    if (!item) continue;
+    const item = named(company.id, company.name);
+    if (!item) throw new ProviderError("unrecognized_shape", 502);
     organizations.push(item);
-    try {
-      const overview = await apiGetJson(
-        env,
-        fetchImpl,
-        runtime,
-        connection,
-        `${runtime.apiBase}/companies/${encodeURIComponent(item.id)}/overview`
-      );
-      const growers = Array.isArray(overview.growers) ? overview.growers : [];
-      for (const grower of growers) {
-        if (!grower || typeof grower !== "object") continue;
-        const farms = Array.isArray(grower.farms) ? grower.farms : [];
-        for (const farm of farms) {
-          if (!farm || typeof farm !== "object") continue;
-          const farmFields = Array.isArray(farm.fields) ? farm.fields : [];
-          for (const field of farmFields) {
-            if (!field || typeof field !== "object") continue;
-            const fieldItem = named(field.id, field.name);
-            if (fieldItem) fields.push(fieldItem);
-          }
-        }
-      }
-    } catch {
-      const growers = await cnhCollect(
-        env,
-        fetchImpl,
-        runtime,
-        connection,
-        `/companies/${encodeURIComponent(item.id)}/growers`,
-        "growers"
-      );
-      for (const grower of growers) {
-        const growerId = String(grower.id || "");
-        if (!growerId) continue;
-        const farms = await cnhCollect(
-          env,
-          fetchImpl,
-          runtime,
-          connection,
-          `/companies/${encodeURIComponent(item.id)}/growers/${encodeURIComponent(growerId)}/farms`,
-          "farms"
-        );
-        for (const farm of farms) {
-          const farmId = String(farm.id || "");
-          if (!farmId) continue;
-          const farmFields = await cnhCollect(
-            env,
-            fetchImpl,
-            runtime,
-            connection,
-            `/companies/${encodeURIComponent(item.id)}/farms/${encodeURIComponent(farmId)}/fields`,
-            "fields"
-          );
-          for (const field of farmFields) {
-            const fieldItem = named(field.id, field.name);
-            if (fieldItem) fields.push(fieldItem);
-          }
-        }
-      }
+    if (budget.remaining <= 0) {
+      partial = true;
+      notes.push("Field listing stopped to stay within the request limit.");
+      break;
     }
+    const overview = await apiGetJson(
+      env,
+      fetchImpl,
+      runtime,
+      connection,
+      `${runtime.apiBase}/companies/${encodeURIComponent(item.id)}/overview`,
+      budget
+    );
+    fields.push(...fieldsFromOverview(overview));
   }
+  if (partial) notes.push("Field count is partial.");
   return {
     provider: "cnh",
     organizations,
     organizationCount: organizations.length,
+    organizationCountPartial: false,
     fields,
     fieldCount: fields.length,
-    notes: []
+    fieldCountPartial: partial,
+    notes
   };
 }
 async function readInventory(env, fetchImpl, runtime, connection) {
@@ -863,74 +952,114 @@ function withSessionCookie(response, rawId, origin, setCookie) {
   headers.append("Set-Cookie", sessionCookie(rawId, origin, Math.floor(SESSION_TTL_MS / 1e3)));
   return new Response(response.body, { status: response.status, headers });
 }
-function originOf(request, env) {
-  const url = new URL(request.url);
-  if (env.PUBLIC_ORIGIN) return env.PUBLIC_ORIGIN.replace(/\/$/, "");
-  return url.origin;
-}
 async function readForm(request) {
-  const text = await request.text();
-  return new URLSearchParams(text);
+  return new URLSearchParams(await request.text());
 }
-function csrfOk(request, env) {
-  const origin = request.headers.get("Origin");
-  const expected = originOf(request, env);
-  if (origin) return origin === expected || origin === new URL(request.url).origin;
-  const site = request.headers.get("Sec-Fetch-Site");
-  return site === "same-origin" || site === "none" || site === null;
+async function pageModel(env, session, extra = {}) {
+  const connections = session && globalReady(env) ? await listConnections(env.DB, session.idHash, {
+    deere: deereRuntime(env).environment,
+    cnh: cnhRuntime(env).environment
+  }) : [];
+  return {
+    deereReady: deereReady(env),
+    cnhReady: cnhReady(env),
+    deereConnected: connections.some((row) => row.provider === "deere"),
+    cnhConnected: connections.some((row) => row.provider === "cnh"),
+    ...extra
+  };
 }
-async function handleRequest(request, env, fetchImpl = fetch) {
+async function cleanupExpired(env, fetchImpl = fetch, now = Date.now()) {
+  if (!env.DB) return;
+  const expired = await listExpiredConnections(env.DB, now);
+  for (const row of expired) {
+    if (!row.refresh_token_enc || !env.TOKEN_ENCRYPTION_KEY) continue;
+    try {
+      const refresh = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, row.refresh_token_enc);
+      await revokeRefreshToken(fetchImpl, runtimeFor(env, row.provider), refresh);
+    } catch {
+      logEvent("cleanup_revoke_skipped", { provider: row.provider });
+    }
+  }
+  const result = await deleteExpiredData(env.DB, now);
+  logEvent("cleanup_expired", { sessions: result.sessions, connections: expired.length });
+}
+async function handleRequest(request, env, fetchImpl = fetch, originFetch = fetch) {
   const url = new URL(request.url);
   const path = safePath(url.pathname);
   const now = Date.now();
-  const origin = new URL(request.url).origin;
+  const origin = url.origin;
+  if (!isHandledPath(path)) {
+    if (request.headers.get("x-caneos-origin-pass") === "1") {
+      return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
+    }
+    try {
+      const headers = new Headers(request.headers);
+      headers.set("x-caneos-origin-pass", "1");
+      return await originFetch(new Request(request, { headers }));
+    } catch {
+      return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
+    }
+  }
+  if (path.startsWith("/connect/mock/")) {
+    if (!mockEnabled(env)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
+    return handleMockProvider(request);
+  }
   if (path === "/connect/health") {
-    const missing2 = missingSecrets(env);
-    return jsonResponse({ ok: missing2.length === 0, missing: missing2.length ? missing2 : void 0 });
+    return jsonResponse({
+      ok: globalReady(env),
+      deere: deereReady(env),
+      cnh: cnhReady(env)
+    });
   }
   const cookies = parseCookies(request.headers.get("Cookie"));
-  const { session, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
-  const wrap = (response) => withSessionCookie(response, session.rawId, origin, setCookie);
-  const missing = missingSecrets(env);
-  const configured = missing.length === 0;
-  const deereEnv = deereRuntime(env).environment;
-  const cnhEnv = cnhRuntime(env).environment;
   if (path === "/connect" && request.method === "GET") {
-    const connections = configured ? await listConnections(env.DB, session.idHash, { deere: deereEnv, cnh: cnhEnv }) : [];
+    const { session: session2, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
+    const wrap = (response) => withSessionCookie(response, session2.rawId, origin, setCookie);
+    const provider = parseProvider(url.searchParams.get("provider"));
     const notice = url.searchParams.get("notice") || void 0;
     const error = url.searchParams.get("error") || void 0;
-    const brand = url.searchParams.get("brand");
+    const partnership = url.searchParams.get("from") === "partnership";
+    if (provider && !notice && !error && providerReady(env, provider)) {
+      const start = new URL("/connect/start", origin);
+      start.searchParams.set("provider", provider);
+      if (provider === "cnh" && partnership) start.searchParams.set("from", "partnership");
+      const brand = url.searchParams.get("brand");
+      if (brand) start.searchParams.set("brand", brand);
+      return wrap(redirectResponse(start.pathname + start.search));
+    }
     return wrap(
       htmlResponse(
-        renderConnectPage({
-          configured,
-          missing,
-          deereConnected: connections.some((row) => row.provider === "deere"),
-          cnhConnected: connections.some((row) => row.provider === "cnh"),
-          notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : void 0,
-          error: error === "denied" ? "Sign-in was cancelled." : error === "state" ? "This sign-in could not be verified. Start again from this page." : error === "config" ? "Connections are unavailable until required secrets are configured." : error === "failed" ? "The connection could not be completed." : void 0,
-          partnershipBrand: brand
-        })
+        renderConnectPage(
+          await pageModel(env, session2, {
+            notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : void 0,
+            error: error === "denied" ? "Sign-in was cancelled." : error === "state" ? "This sign-in could not be verified. Start again from this page." : error === "config" ? "That connection is not available yet." : error === "failed" ? "The connection could not be completed." : void 0,
+            partnership,
+            focusProvider: provider,
+            returnLinks: partnership ? partnershipLinks(env) : void 0
+          })
+        )
       )
     );
   }
   if (path === "/connect/start" && request.method === "GET") {
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    const { session: session2, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
+    const wrap = (response) => withSessionCookie(response, session2.rawId, origin, setCookie);
     const provider = parseProvider(url.searchParams.get("provider"));
     if (!provider) return wrap(htmlResponse(renderMessagePage("Unknown provider", "Choose John Deere or CNH FieldOps."), 400));
+    if (!providerReady(env, provider)) return wrap(redirectResponse("/connect?error=config"));
     const runtime = runtimeFor(env, provider);
-    const { verifier, challenge } = await pkcePair();
+    const pkce = runtime.usePkce ? await pkcePair() : { verifier: "", challenge: "" };
     const state = randomToken(24);
     let returnTo = "/connect";
     if (provider === "cnh" && url.searchParams.get("from") === "partnership") {
-      returnTo = partnershipReturnUrl(env, url.searchParams.get("brand")) || "/connect";
+      returnTo = partnershipReturnUrl(env, url.searchParams.get("brand")) || "partnership";
     }
     await insertOAuthState(env.DB, {
       state,
-      sessionIdHash: session.idHash,
+      sessionIdHash: session2.idHash,
       provider,
       environment: runtime.environment,
-      codeVerifierEnc: await encryptSecret(env.TOKEN_ENCRYPTION_KEY, verifier),
+      codeVerifierEnc: pkce.verifier ? await encryptSecret(env.TOKEN_ENCRYPTION_KEY, pkce.verifier) : "",
       returnTo,
       now
     });
@@ -940,52 +1069,54 @@ async function handleRequest(request, env, fetchImpl = fetch) {
     authorize.searchParams.set("redirect_uri", runtime.redirectUri);
     authorize.searchParams.set("scope", runtime.scopes);
     authorize.searchParams.set("state", state);
-    authorize.searchParams.set("code_challenge", challenge);
-    authorize.searchParams.set("code_challenge_method", "S256");
+    if (runtime.usePkce) {
+      authorize.searchParams.set("code_challenge", pkce.challenge);
+      authorize.searchParams.set("code_challenge_method", "S256");
+    }
     if (provider === "cnh") {
       authorize.searchParams.set("audience", runtime.audience || "");
       authorize.searchParams.set("connection", runtime.connection || "");
     }
-    logEvent("oauth_start", { provider, environment: runtime.environment });
+    logEvent("oauth_start", { provider, environment: runtime.environment, pkce: runtime.usePkce });
     return wrap(redirectResponse(authorize.toString()));
   }
+  const session = await loadSession(env.DB, cookies[SESSION_COOKIE], now);
   if (path === "/callback" && request.method === "GET") {
-    if (!configured) return wrap(htmlResponse(renderMessagePage("Unavailable", "Connections are not configured."), 503));
+    if (!session) return redirectResponse("/connect?error=state");
     const error = url.searchParams.get("error");
     const code = url.searchParams.get("code") || "";
     const state = url.searchParams.get("state") || "";
     if (!code && !error) {
-      const pending = await getConnection(env.DB, session.idHash, "deere", deereEnv);
+      const pending = await getConnection(env.DB, session.idHash, "deere", deereRuntime(env).environment);
       if (pending?.pending_org_connection) {
         await setPendingOrgConnection(env.DB, pending.id, session.idHash, false, now);
         logEvent("deere_org_connection_return", { provider: "deere" });
-        return wrap(redirectResponse("/connect?notice=connected"));
+        return redirectResponse("/connect?notice=connected");
       }
-      return wrap(
-        htmlResponse(
-          renderMessagePage("Nothing to complete", "This callback did not include a sign-in result. Start again from the connect page."),
-          400
-        )
+      return htmlResponse(
+        renderMessagePage("Nothing to complete", "This callback did not include a sign-in result. Start again from the connect page."),
+        400
       );
     }
     if (!state) {
       logEvent("oauth_callback_missing_state", { has_code: Boolean(code), has_error: Boolean(error) });
-      return wrap(redirectResponse("/connect?error=state"));
+      return redirectResponse("/connect?error=state");
     }
     const consumed = await consumeOAuthState(env.DB, state, session.idHash, now);
     if (!consumed) {
       logEvent("oauth_state_rejected", {});
-      return wrap(redirectResponse("/connect?error=state"));
+      return redirectResponse("/connect?error=state");
     }
     if (error) {
-      logEvent("oauth_denied", { provider: consumed.provider, error: error.slice(0, 40) });
-      return wrap(redirectResponse("/connect?error=denied"));
+      logEvent("oauth_denied", { provider: consumed.provider });
+      return redirectResponse("/connect?error=denied");
     }
-    if (!code) return wrap(redirectResponse("/connect?error=failed"));
+    if (!code) return redirectResponse("/connect?error=failed");
+    if (!providerReady(env, consumed.provider)) return redirectResponse("/connect?error=config");
     const runtime = runtimeFor(env, consumed.provider);
-    if (runtime.environment !== consumed.environment) return wrap(redirectResponse("/connect?error=failed"));
+    if (runtime.environment !== consumed.environment) return redirectResponse("/connect?error=failed");
     try {
-      const verifier = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, consumed.codeVerifierEnc);
+      const verifier = consumed.codeVerifierEnc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, consumed.codeVerifierEnc) : "";
       const tokens = await exchangeAuthorizationCode(fetchImpl, runtime, code, verifier, now);
       await upsertConnection(env.DB, {
         sessionIdHash: session.idHash,
@@ -1005,66 +1136,50 @@ async function handleRequest(request, env, fetchImpl = fetch) {
           const connectionsUrl = await findDeereConnectionsUrl(env, fetchImpl, runtime, stored);
           if (connectionsUrl) {
             await setPendingOrgConnection(env.DB, stored.id, session.idHash, true, now);
-            return wrap(redirectResponse(connectionsUrl));
+            return redirectResponse(connectionsUrl);
           }
         }
       }
-      if (consumed.returnTo && consumed.returnTo !== "/connect" && isAllowedPartnershipUrl(consumed.returnTo)) {
-        return wrap(redirectResponse(consumed.returnTo));
+      if (consumed.returnTo === "partnership") {
+        return redirectResponse("/connect?notice=connected&from=partnership");
       }
-      return wrap(redirectResponse("/connect?notice=connected"));
+      if (consumed.returnTo && consumed.returnTo !== "/connect" && isAllowedPartnershipUrl(consumed.returnTo)) {
+        return redirectResponse(consumed.returnTo);
+      }
+      return redirectResponse("/connect?notice=connected");
     } catch {
       logEvent("oauth_callback_failed", { provider: consumed.provider });
-      return wrap(redirectResponse("/connect?error=failed"));
+      return redirectResponse("/connect?error=failed");
     }
   }
   if (path === "/connect/check" && request.method === "GET") {
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    if (!session) return redirectResponse("/connect?error=failed");
     const provider = parseProvider(url.searchParams.get("provider"));
-    if (!provider) return wrap(redirectResponse("/connect?error=failed"));
+    if (!provider || !providerReady(env, provider)) return redirectResponse("/connect?error=config");
     const runtime = runtimeFor(env, provider);
     const connection = await getConnection(env.DB, session.idHash, provider, runtime.environment);
-    const connections = await listConnections(env.DB, session.idHash, { deere: deereEnv, cnh: cnhEnv });
     if (!connection) {
-      return wrap(
-        htmlResponse(
-          renderConnectPage({
-            configured,
-            missing,
-            deereConnected: connections.some((row) => row.provider === "deere"),
-            cnhConnected: connections.some((row) => row.provider === "cnh"),
-            error: "Connect this provider first."
-          }),
-          400
-        )
-      );
+      return htmlResponse(renderConnectPage(await pageModel(env, session, { error: "Connect this provider first." })), 400);
     }
     try {
       const inventory = await readInventory(env, fetchImpl, runtime, connection);
-      return wrap(
-        htmlResponse(
-          renderConnectPage({
-            configured,
-            missing,
-            deereConnected: connections.some((row) => row.provider === "deere"),
-            cnhConnected: connections.some((row) => row.provider === "cnh"),
-            inventory
-          })
-        )
-      );
+      if (inventory.connectionsUrl && connection) {
+        await setPendingOrgConnection(env.DB, connection.id, session.idHash, true, now);
+      }
+      return htmlResponse(renderConnectPage(await pageModel(env, session, { inventory })));
     } catch {
-      return wrap(redirectResponse("/connect?error=failed"));
+      return redirectResponse("/connect?error=failed");
     }
   }
   if (path === "/connect/disconnect" && request.method === "POST") {
-    if (!csrfOk(request, env)) return wrap(htmlResponse(renderMessagePage("Blocked", "This disconnect request was rejected."), 403));
-    if (!configured) return wrap(redirectResponse("/connect?error=config"));
+    if (!csrfOk(request)) return htmlResponse(renderMessagePage("Blocked", "This disconnect request was rejected."), 403);
+    if (!session) return redirectResponse("/connect?error=failed");
     const form = await readForm(request);
     const provider = parseProvider(form.get("provider"));
-    if (!provider) return wrap(redirectResponse("/connect?error=failed"));
+    if (!provider) return redirectResponse("/connect?error=failed");
     const runtime = runtimeFor(env, provider);
     const removed = await deleteConnection(env.DB, session.idHash, provider, runtime.environment);
-    if (removed?.refresh_token_enc) {
+    if (removed?.refresh_token_enc && env.TOKEN_ENCRYPTION_KEY) {
       try {
         const refresh = await decryptSecret(env.TOKEN_ENCRYPTION_KEY, removed.refresh_token_enc);
         await revokeRefreshToken(fetchImpl, runtime, refresh);
@@ -1073,32 +1188,34 @@ async function handleRequest(request, env, fetchImpl = fetch) {
       }
     }
     logEvent("disconnected", { provider });
-    return wrap(redirectResponse("/connect?notice=disconnected"));
+    return redirectResponse("/connect?notice=disconnected");
   }
   if (path === "/connect/inventory" && request.method === "GET") {
-    if (!configured) return wrap(jsonResponse({ error: "unconfigured" }, 503));
+    if (!session) return jsonResponse({ error: "not_connected" }, 404);
     const provider = parseProvider(url.searchParams.get("provider"));
-    if (!provider) return wrap(jsonResponse({ error: "unknown_provider" }, 400));
+    if (!provider) return jsonResponse({ error: "unknown_provider" }, 400);
+    if (!providerReady(env, provider)) return jsonResponse({ error: "unavailable" }, 503);
     const runtime = runtimeFor(env, provider);
     const connection = await getConnection(env.DB, session.idHash, provider, runtime.environment);
-    if (!connection) return wrap(jsonResponse({ error: "not_connected" }, 404));
+    if (!connection) return jsonResponse({ error: "not_connected" }, 404);
     try {
       const inventory = await readInventory(env, fetchImpl, runtime, connection);
-      return wrap(
-        jsonResponse({
-          provider,
-          organizationCount: inventory.organizationCount,
-          fieldCount: inventory.fieldCount,
-          organizations: inventory.organizations.slice(0, 8),
-          fields: inventory.fields.slice(0, 8),
-          notes: inventory.notes
-        })
-      );
+      return jsonResponse({
+        provider,
+        organizationCount: inventory.organizationCount,
+        organizationCountPartial: inventory.organizationCountPartial,
+        fieldCount: inventory.fieldCount,
+        fieldCountPartial: inventory.fieldCountPartial,
+        organizations: inventory.organizations.slice(0, 8),
+        fields: inventory.fields.slice(0, 8),
+        notes: inventory.notes,
+        connectionsUrl: inventory.connectionsUrl || null
+      });
     } catch {
-      return wrap(jsonResponse({ error: "read_failed" }, 502));
+      return jsonResponse({ error: "read_failed" }, 502);
     }
   }
-  return wrap(htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404));
+  return htmlResponse(renderMessagePage("Not found", "This path is not part of the CaneOS connect service."), 404);
 }
 var index_default = {
   async fetch(request, env) {
@@ -1108,9 +1225,13 @@ var index_default = {
       logEvent("unhandled_error", { name: error instanceof Error ? error.name : "error" });
       return htmlResponse(renderMessagePage("Unavailable", "The connect service could not complete this request."), 500);
     }
+  },
+  async scheduled(_event, env) {
+    await cleanupExpired(env);
   }
 };
 export {
+  cleanupExpired,
   index_default as default,
   handleRequest
 };
