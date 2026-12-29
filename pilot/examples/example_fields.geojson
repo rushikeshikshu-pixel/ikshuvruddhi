@@ -1,0 +1,66 @@
+{
+  "type": "FeatureCollection",
+  "name": "EXAMPLE DATA near Pradopolis SP — not mill fields",
+  "features": [
+    {
+      "type": "Feature",
+      "id": "ex-1",
+      "properties": { "fieldId": "ex-1", "name": "Exemplo Norte", "farm": "Fazenda Exemplo", "areaHa": 18.4 },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [[[
+          [-48.0748, -21.3120],
+          [-48.0708, -21.3120],
+          [-48.0708, -21.3155],
+          [-48.0748, -21.3155],
+          [-48.0748, -21.3120]
+        ]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "ex-2",
+      "properties": { "fieldId": "ex-2", "name": "Exemplo Leste", "farm": "Fazenda Exemplo", "areaHa": 16.1 },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [[[
+          [-48.0698, -21.3122],
+          [-48.0656, -21.3122],
+          [-48.0656, -21.3156],
+          [-48.0698, -21.3156],
+          [-48.0698, -21.3122]
+        ]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "ex-3",
+      "properties": { "fieldId": "ex-3", "name": "Exemplo Sul", "farm": "Fazenda Exemplo", "areaHa": 21.0 },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [[[
+          [-48.0746, -21.3170],
+          [-48.0698, -21.3170],
+          [-48.0698, -21.3212],
+          [-48.0746, -21.3212],
+          [-48.0746, -21.3170]
+        ]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "id": "ex-4",
+      "properties": { "fieldId": "ex-4", "name": "Exemplo Oeste", "farm": "Fazenda Exemplo", "areaHa": 14.7 },
+      "geometry": {
+        "type": "MultiPolygon",
+        "coordinates": [[[
+          [-48.0648, -21.3172],
+          [-48.0606, -21.3172],
+          [-48.0606, -21.3210],
+          [-48.0648, -21.3210],
+          [-48.0648, -21.3172]
+        ]]]
+      }
+    }
+  ]
+}

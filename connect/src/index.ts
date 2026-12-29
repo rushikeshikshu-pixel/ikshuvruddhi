@@ -15,6 +15,9 @@ import {
   providerReady,
   runtimeFor,
 } from "./config";
+import { handleMillCallback, handleMillOrgReturn, handleMillRoutes } from "./millFlow";
+import { expireUnusedInvites } from "./millStore";
+import { handleStaffRequest } from "./staff";
 import { decryptSecret, encryptSecret, pkcePair, randomToken } from "./crypto";
 import {
   csrfOk,
@@ -90,6 +93,7 @@ export async function cleanupExpired(env: AppEnv, fetchImpl: FetchLike = fetch, 
     }
   }
   const result = await deleteExpiredData(env.DB, now);
+  await expireUnusedInvites(env.DB, now);
   logEvent("cleanup_expired", { sessions: result.sessions, connections: expired.length });
 }
 
@@ -131,6 +135,13 @@ export async function handleRequest(
   }
 
   const cookies = parseCookies(request.headers.get("Cookie"));
+
+  if (path.startsWith("/connect/staff/")) {
+    return handleStaffRequest(request, env, fetchImpl, path, now);
+  }
+
+  const millResponse = await handleMillRoutes(request, env, fetchImpl, path, cookies, now, origin, withSessionCookie);
+  if (millResponse) return millResponse;
 
   if (path === "/connect" && request.method === "GET") {
     const session = await loadSession(env.DB, cookies[SESSION_COOKIE], now);
@@ -210,6 +221,8 @@ export async function handleRequest(
     const state = url.searchParams.get("state") || "";
 
     if (!code && !error) {
+      const millReturn = await handleMillOrgReturn(env, fetchImpl, session, now);
+      if (millReturn) return millReturn;
       const pending = await getConnection(env.DB, session.idHash, "deere", deereRuntime(env).environment);
       if (pending?.pending_org_connection) {
         await setPendingOrgConnection(env.DB, pending.id, session.idHash, false, now);
@@ -254,6 +267,9 @@ export async function handleRequest(
     try {
       const verifier = consumed.codeVerifierEnc ? await decryptSecret(env.TOKEN_ENCRYPTION_KEY, consumed.codeVerifierEnc) : "";
       const tokens = await exchangeAuthorizationCode(fetchImpl, runtime, code, verifier, now);
+      if (consumed.flow === "mill" && consumed.millId) {
+        return handleMillCallback(env, fetchImpl, session, consumed.millId, consumed.inviteId, tokens, now);
+      }
       await upsertConnection(env.DB, {
         sessionIdHash: session.idHash,
         provider: consumed.provider,

@@ -36,6 +36,7 @@ npm install
 cp .dev.vars.example .dev.vars
 # fill TOKEN_ENCRYPTION_KEY with: openssl rand -base64 32
 # fill the three provider secrets for any live OAuth test
+# fill STAFF_API_SECRET to exercise the mill staff API locally
 npx wrangler d1 migrations apply cane-os-connect --local
 npm test
 npx wrangler dev --local --ip 127.0.0.1 --port 8787 \
@@ -54,6 +55,7 @@ Secrets, never commit:
 - `DEERE_CLIENT_SECRET`
 - `CNH_CLIENT_SECRET`
 - `CNH_SUBSCRIPTION_KEY`
+- `STAFF_API_SECRET` — staff mill API. If this secret is unset, `/connect/staff/*` returns 404.
 
 Production plain variables:
 
@@ -75,7 +77,46 @@ The encryption key, D1 binding, and public URLs are required globally. Deere and
 
 A session cookie is created when a visitor starts OAuth, not on every anonymous page view. Connections are stored against a hash of that session id. A visitor only sees connections created in that browser. There is no mill login in this Worker.
 
-An hourly scheduled handler deletes expired sessions, best-effort revokes their refresh tokens, deletes those connections, and removes stale OAuth state.
+An hourly scheduled handler deletes expired sessions, best-effort revokes their refresh tokens, deletes those anonymous connections, and removes stale OAuth state. Durable mill connections are not deleted by that cleanup.
+
+## Mill pilot connections
+
+Staff create a mill and a one-time invite with the private API below. The mill opens `/connect/mill?invite=...`, sees Portuguese or English copy that CaneOS keeps read access until disconnect, and connects John Deere. The Worker stores AES-GCM encrypted tokens on a mill connection that survives the 7-day browser session. Granted organizations are bound to that mill only.
+
+The mill can disconnect immediately after connecting, or later with a staff-issued management link. Staff can revoke. Both paths delete stored tokens and best-effort revoke the refresh token.
+
+Anonymous `/connect` and CNH stay on the original session flow.
+
+## Staff API
+
+All staff routes sit under `/connect/staff/` and require `Authorization: Bearer $STAFF_API_SECRET`. The compare is constant-time. Responses never include tokens.
+
+```bash
+# create mill + invite
+curl -sS -X POST "$ORIGIN/connect/staff/mills" \
+  -H "Authorization: Bearer $STAFF_API_SECRET" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Usina Exemplo"}'
+
+# list status
+curl -sS "$ORIGIN/connect/staff/mills" -H "Authorization: Bearer $STAFF_API_SECRET"
+
+# new invite or management link
+curl -sS -X POST "$ORIGIN/connect/staff/mills/$MILL_ID/invites" -H "Authorization: Bearer $STAFF_API_SECRET"
+curl -sS -X POST "$ORIGIN/connect/staff/mills/$MILL_ID/manage-link" -H "Authorization: Bearer $STAFF_API_SECRET"
+
+# export fields; follow nextCursor until it is null
+curl -sS "$ORIGIN/connect/staff/mills/$MILL_ID/fields" -H "Authorization: Bearer $STAFF_API_SECRET"
+
+# revoke
+curl -sS -X POST "$ORIGIN/connect/staff/mills/$MILL_ID/revoke" -H "Authorization: Bearer $STAFF_API_SECRET"
+```
+
+The export is GeoJSON with field id, name, farm, and area. Active Deere boundaries are converted from multipolygons and rings, including interior holes and the passable flag. Fields without an active boundary are listed in `fieldsWithoutBoundary`. Each request stays inside the Workers subrequest budget; clients must page with `cursor`.
+
+Scopes stay `org1 ag1 offline_access`. The Worker does not request harvest or operations data and does not write to Deere.
+
+The offline ranking job is in `pilot/`. See `pilot/README.md`.
 
 A callback with a code and no `state` is never exchanged. The visitor is sent back to `/connect` to start again.
 
@@ -93,7 +134,7 @@ Upload `connect/dist/worker.js` as an ES module Worker.
 Do these only after the owner approves. Do not change the Pages project, DNS CNAME, or Pages custom domain.
 
 1. Create D1 database `cane-os-connect`.
-2. Apply migrations in filename order. Today that is only `connect/migrations/0001_init.sql`. With the API, run the statements in that file, then record the migration if you also use Wrangler later:
+2. Apply migrations in filename order. Live D1 already has `0001_init.sql`. Apply only `connect/migrations/0002_mill_pilot.sql` on that database. The new file is additive: it creates mill tables and adds nullable columns on `oauth_states`. It does not drop or rewrite existing session connections. With the API, run the statements in that file, then record the migration if you also use Wrangler later:
    - `POST /accounts/{account_id}/d1/database/{database_id}/query`
    - SQL may contain multiple statements separated by semicolons.
 3. Upload the Worker with `PUT /accounts/{account_id}/workers/scripts/cane-os-connect` as multipart form data:
@@ -104,7 +145,7 @@ Do these only after the owner approves. Do not change the Pages project, DNS CNA
    - bindings:
      - `{ "type": "d1", "name": "DB", "id": "<D1_DATABASE_ID>" }`
      - plain text bindings for every production variable in the table above
-     - secret text bindings for the four secret names above
+     - secret text bindings for the four original secret names plus `STAFF_API_SECRET`
    - `observability.enabled`: `true`
    - `observability.redact_query_string`: `true`
    - `observability.logs.enabled`: `true`
@@ -130,10 +171,12 @@ Do these only after the owner approves. Do not change the Pages project, DNS CNA
 
 ## Rollback
 
-1. Delete the two Worker routes. `/connect` and `/callback` return to Pages, which currently 404s those paths.
-2. If needed, upload the previous Worker version.
-3. D1 data is not rolled back with Worker code.
-4. Do not change the Pages project, DNS CNAME, or custom domain as part of rollback.
+1. Upload the previous Worker bundle from PR #4 if the new mill routes must be withdrawn. Anonymous `/connect` continues to work on either version.
+2. Leave `0002_mill_pilot.sql` in place. The added tables and columns are unused by the previous Worker. Do not drop mill tables on a live database unless the owner asks and mill tokens have already been revoked.
+3. Unset `STAFF_API_SECRET` to disable the staff API without a code rollback.
+4. D1 data is not rolled back with Worker code.
+5. Do not change the Pages project, DNS CNAME, or custom domain as part of rollback.
+6. Deleting the two Worker routes remains the last-resort rollback from the original runbook: `/connect` and `/callback` then return to Pages.
 
 ## Provider notes
 

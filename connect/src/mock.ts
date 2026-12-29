@@ -36,12 +36,56 @@ export async function handleMockProvider(request: Request): Promise<Response> {
     });
   }
 
+  if (path.includes("/platform/organizations") && path.endsWith("/boundaries")) {
+    return jsonResponse({
+      total: 1,
+      values: [
+        {
+          id: "b1",
+          name: "North field",
+          active: true,
+          area: { valueAsDouble: 12.5, unit: "ha" },
+          multipolygons: [
+            {
+              rings: [
+                {
+                  type: "exterior",
+                  passable: false,
+                  points: [
+                    { lat: -21.321, lon: -48.065 },
+                    { lat: -21.321, lon: -48.064 },
+                    { lat: -21.322, lon: -48.064 },
+                    { lat: -21.322, lon: -48.065 },
+                    { lat: -21.321, lon: -48.065 },
+                  ],
+                },
+                {
+                  type: "interior",
+                  passable: true,
+                  points: [
+                    { lat: -21.3213, lon: -48.0647 },
+                    { lat: -21.3213, lon: -48.0645 },
+                    { lat: -21.3215, lon: -48.0645 },
+                    { lat: -21.3215, lon: -48.0647 },
+                    { lat: -21.3213, lon: -48.0647 },
+                  ],
+                },
+              ],
+            },
+          ],
+          links: [{ rel: "field", uri: "https://partnerapi.deere.com/platform/organizations/11/fields/f1" }],
+        },
+      ],
+      links: [],
+    });
+  }
+
   if (path.includes("/platform/organizations") && path.endsWith("/fields")) {
     return jsonResponse({
       total: 2,
       values: [
-        { id: "f1", name: "North field" },
-        { id: "f2", name: "South field" },
+        { id: "f1", name: "North field", farms: { farms: [{ id: "farm1", name: "Fazenda Norte" }] } },
+        { id: "f2", name: "South field", farms: { farms: [{ id: "farm2", name: "Fazenda Sul" }] } },
       ],
       links: [],
     });

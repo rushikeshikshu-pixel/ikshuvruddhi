@@ -17,6 +17,7 @@ export interface AppEnv {
   CNH_USE_PKCE?: string;
   TOKEN_ENCRYPTION_KEY: string;
   MOCK_PROVIDERS?: string;
+  STAFF_API_SECRET?: string;
 }
 
 export interface SessionRecord {
@@ -37,6 +38,51 @@ export interface ConnectionRow {
   org_connect_started_at: number | null;
   refresh_lock_until: number | null;
   refresh_lock_owner: string | null;
+  mill_id?: string | null;
+  status?: string | null;
+}
+
+export interface MillRow {
+  id: string;
+  name: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MillInviteRow {
+  id: string;
+  mill_id: string;
+  token_hash: string;
+  kind: "connect" | "manage";
+  expires_at: number;
+  used_at: number | null;
+  started_session_hash: string | null;
+  created_at: number;
+}
+
+export interface MillConnectionRow {
+  id: string;
+  mill_id: string;
+  provider: ProviderId;
+  environment: string;
+  access_token_enc: string;
+  refresh_token_enc: string | null;
+  token_expires_at: number | null;
+  scope: string | null;
+  pending_org_connection: number;
+  org_connect_started_at: number | null;
+  refresh_lock_until: number | null;
+  refresh_lock_owner: string | null;
+  status: string;
+  connecting_session_hash: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface MillOrgRow {
+  mill_id: string;
+  org_id: string;
+  org_name: string;
 }
 
 export interface TokenSet {

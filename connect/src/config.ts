@@ -8,6 +8,9 @@ export const REFRESH_LOCK_MS = 20 * 1000;
 export const MAX_PAGES = 8;
 export const MAX_SUBREQUESTS = 40;
 export const SHORT_LIST = 8;
+export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const MANAGE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const EXPORT_PAGE_BUDGET = 40;
 
 export const DEERE_SCOPES = "org1 ag1 offline_access";
 
@@ -166,6 +169,10 @@ export function cookieSecure(origin: string): boolean {
   return origin.startsWith("https://");
 }
 
+export function staffApiEnabled(env: AppEnv): boolean {
+  return Boolean(env.STAFF_API_SECRET && env.STAFF_API_SECRET.trim());
+}
+
 export function isHandledPath(path: string): boolean {
   return (
     path === "/connect" ||
@@ -174,6 +181,11 @@ export function isHandledPath(path: string): boolean {
     path === "/connect/check" ||
     path === "/connect/disconnect" ||
     path === "/connect/inventory" ||
+    path === "/connect/mill" ||
+    path === "/connect/mill/start" ||
+    path === "/connect/mill/disconnect" ||
+    path === "/connect/mill/manage" ||
+    path.startsWith("/connect/staff/") ||
     path === "/callback" ||
     path.startsWith("/connect/mock/")
   );

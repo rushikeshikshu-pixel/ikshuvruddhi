@@ -8,6 +8,10 @@ export class MemoryD1 {
   sessions = new Map<string, Row>();
   states = new Map<string, Row>();
   connections = new Map<string, Row>();
+  mills = new Map<string, Row>();
+  invites = new Map<string, Row>();
+  millConnections = new Map<string, Row>();
+  millOrgs = new Map<string, Row>();
 
   prepare(query: string) {
     return new MemoryStatement(this, query);
@@ -83,6 +87,41 @@ class MemoryStatement {
       const n = [...this.db.states.values()].filter((row) => Number(row.expires_at) <= Number(v[0])).length;
       return [{ n }];
     }
+    if (sql.startsWith("SELECT id, name, created_at, updated_at FROM mills WHERE id = ?")) {
+      const row = this.db.mills.get(String(v[0]));
+      return row ? [clone(row)] : [];
+    }
+    if (sql.startsWith("SELECT id, name, created_at, updated_at FROM mills ORDER BY created_at ASC")) {
+      return [...this.db.mills.values()].sort((a, b) => Number(a.created_at) - Number(b.created_at)).map(clone);
+    }
+    if (sql.includes("FROM mill_invites WHERE token_hash = ?")) {
+      const row = [...this.db.invites.values()].find((item) => item.token_hash === v[0]);
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM mill_invites WHERE id = ?")) {
+      const row = this.db.invites.get(String(v[0]));
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM mill_connections WHERE mill_id = ?")) {
+      const row = [...this.db.millConnections.values()].find((item) => item.mill_id === v[0]);
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM mill_connections WHERE id = ?")) {
+      const row = this.db.millConnections.get(String(v[0]));
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM mill_connections WHERE connecting_session_hash = ? AND environment = ?")) {
+      const row = [...this.db.millConnections.values()].find(
+        (item) => item.connecting_session_hash === v[0] && item.environment === v[1],
+      );
+      return row ? [clone(row)] : [];
+    }
+    if (sql.includes("FROM mill_orgs WHERE mill_id = ?")) {
+      return [...this.db.millOrgs.values()]
+        .filter((row) => row.mill_id === v[0])
+        .sort((a, b) => String(a.org_name).localeCompare(String(b.org_name)))
+        .map(clone);
+    }
     throw new Error(`unsupported select: ${sql}`);
   }
 
@@ -104,6 +143,9 @@ class MemoryStatement {
         created_at: v[6],
         expires_at: v[7],
         consumed_at: null,
+        mill_id: v[8] ?? null,
+        invite_id: v[9] ?? null,
+        flow: v[10] ?? null,
       });
       return 1;
     }
@@ -221,6 +263,158 @@ class MemoryStatement {
       row.refresh_lock_until = null;
       row.refresh_lock_owner = null;
       return 1;
+    }
+    if (sql.startsWith("INSERT INTO mills")) {
+      this.db.mills.set(String(v[0]), { id: v[0], name: v[1], created_at: v[2], updated_at: v[3] });
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mills SET updated_at")) {
+      const row = this.db.mills.get(String(v[1]));
+      if (!row) return 0;
+      row.updated_at = v[0];
+      return 1;
+    }
+    if (sql.startsWith("INSERT INTO mill_invites")) {
+      this.db.invites.set(String(v[0]), {
+        id: v[0],
+        mill_id: v[1],
+        token_hash: v[2],
+        kind: v[3],
+        expires_at: v[4],
+        used_at: null,
+        started_session_hash: null,
+        created_at: v[5],
+      });
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_invites SET started_session_hash")) {
+      const row = this.db.invites.get(String(v[1]));
+      if (!row || row.used_at || Number(row.expires_at) <= Number(v[2])) return 0;
+      if (row.started_session_hash && row.started_session_hash !== v[3]) return 0;
+      row.started_session_hash = v[0];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_invites SET used_at")) {
+      const row = this.db.invites.get(String(v[1]));
+      if (!row || row.used_at || Number(row.expires_at) <= Number(v[2])) return 0;
+      row.used_at = v[0];
+      return 1;
+    }
+    if (sql.startsWith("DELETE FROM mill_invites WHERE expires_at")) {
+      let changes = 0;
+      for (const [key, row] of this.db.invites) {
+        if (Number(row.expires_at) <= Number(v[0]) && !row.used_at && row.kind === "connect") {
+          this.db.invites.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
+    }
+    if (sql.startsWith("INSERT INTO mill_connections")) {
+      this.db.millConnections.set(String(v[0]), {
+        id: v[0],
+        mill_id: v[1],
+        provider: v[2],
+        environment: v[3],
+        access_token_enc: v[4],
+        refresh_token_enc: v[5],
+        token_expires_at: v[6],
+        scope: v[7],
+        pending_org_connection: v[8],
+        org_connect_started_at: v[9],
+        refresh_lock_until: null,
+        refresh_lock_owner: null,
+        status: "connected",
+        connecting_session_hash: v[10],
+        created_at: v[11],
+        updated_at: v[12],
+      });
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET access_token_enc = ?, refresh_token_enc = ?, token_expires_at = ?, scope = ?")) {
+      const row = [...this.db.millConnections.values()].find((item) => item.id === v[8] && item.mill_id === v[9]);
+      if (!row) return 0;
+      row.access_token_enc = v[0];
+      row.refresh_token_enc = v[1];
+      row.token_expires_at = v[2];
+      row.scope = v[3];
+      row.pending_org_connection = v[4];
+      row.org_connect_started_at = v[5];
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      row.status = "connected";
+      row.connecting_session_hash = v[6];
+      row.updated_at = v[7];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET access_token_enc = ?, refresh_token_enc = ?, token_expires_at = ?,")) {
+      const row = [...this.db.millConnections.values()].find((item) => item.id === v[4] && item.mill_id === v[5]);
+      if (!row) return 0;
+      row.access_token_enc = v[0];
+      row.refresh_token_enc = v[1];
+      row.token_expires_at = v[2];
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      row.status = "connected";
+      row.updated_at = v[3];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET status = 'needs_reconnect'")) {
+      const row = [...this.db.millConnections.values()].find((item) => item.id === v[1] && item.mill_id === v[2]);
+      if (!row) return 0;
+      row.status = "needs_reconnect";
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      row.updated_at = v[0];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET pending_org_connection")) {
+      const row = [...this.db.millConnections.values()].find((item) => item.id === v[3] && item.mill_id === v[4]);
+      if (!row) return 0;
+      row.pending_org_connection = v[0];
+      row.org_connect_started_at = v[1];
+      row.updated_at = v[2];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET refresh_lock_until = ?, refresh_lock_owner = ?")) {
+      const row = this.db.millConnections.get(String(v[2]));
+      if (!row) return 0;
+      const now = Number(v[3]);
+      if (row.refresh_lock_until && Number(row.refresh_lock_until) >= now) return 0;
+      row.refresh_lock_until = v[0];
+      row.refresh_lock_owner = v[1];
+      return 1;
+    }
+    if (sql.startsWith("UPDATE mill_connections SET refresh_lock_until = NULL, refresh_lock_owner = NULL WHERE id = ? AND refresh_lock_owner = ?")) {
+      const row = this.db.millConnections.get(String(v[0]));
+      if (!row || row.refresh_lock_owner !== v[1]) return 0;
+      row.refresh_lock_until = null;
+      row.refresh_lock_owner = null;
+      return 1;
+    }
+    if (sql.startsWith("DELETE FROM mill_orgs WHERE mill_id = ?")) {
+      let changes = 0;
+      for (const [key, row] of this.db.millOrgs) {
+        if (row.mill_id === v[0]) {
+          this.db.millOrgs.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
+    }
+    if (sql.startsWith("INSERT INTO mill_orgs")) {
+      this.db.millOrgs.set(`${v[0]}:${v[1]}`, { mill_id: v[0], org_id: v[1], org_name: v[2] });
+      return 1;
+    }
+    if (sql.startsWith("DELETE FROM mill_connections WHERE mill_id = ?")) {
+      let changes = 0;
+      for (const [key, row] of this.db.millConnections) {
+        if (row.mill_id === v[0]) {
+          this.db.millConnections.delete(key);
+          changes += 1;
+        }
+      }
+      return changes;
     }
     throw new Error(`unsupported mutate: ${sql}`);
   }

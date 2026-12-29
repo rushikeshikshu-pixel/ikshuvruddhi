@@ -1,0 +1,6 @@
+field_id,name,last_cut,planting,variety,variety_group
+ex-1,Exemplo Norte,2025-04-12,,RB966928,precoce
+ex-2,Exemplo Leste,2025-06-20,,RB867515,medio
+ex-3,Exemplo Sul,,2025-03-01,CTC4,tardio
+ex-4,Exemplo Oeste,2025-05-05,,SP80-1816,precoce
+ex-missing,Sem poligono,2025-07-01,,RB966928,precoce
