@@ -32,8 +32,20 @@ function cnhReady(env) {
 function providerReady(env, provider) {
   return provider === "deere" ? deereReady(env) : cnhReady(env);
 }
-function mockEnabled(env) {
-  return (env.MOCK_PROVIDERS || "").trim() === "1";
+function isLocalHost(hostname) {
+  const host = hostname.trim().toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+function mockEnabled(env, requestUrl) {
+  if ((env.MOCK_PROVIDERS || "").trim() !== "1") return false;
+  try {
+    const publicHost = new URL(env.PUBLIC_ORIGIN).hostname;
+    if (!isLocalHost(publicHost)) return false;
+    if (requestUrl && !isLocalHost(new URL(requestUrl).hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 function cnhUsesPkce(env) {
   return (env.CNH_USE_PKCE || "").trim() === "1";
@@ -255,13 +267,22 @@ async function handleMockProvider(request) {
   if (path.endsWith("/authorize") && request.method === "GET") {
     const redirectUri = url.searchParams.get("redirect_uri") || "";
     const state = url.searchParams.get("state") || "";
-    const target = new URL(redirectUri);
+    let target;
+    try {
+      target = new URL(redirectUri);
+    } catch {
+      return htmlResponse("Invalid mock redirect.", 400);
+    }
+    if (target.origin !== url.origin || target.pathname !== "/callback") {
+      return htmlResponse("Invalid mock redirect.", 400);
+    }
     target.searchParams.set("code", "mock-code");
     target.searchParams.set("state", state);
+    const href = target.toString().replace(/&/g, "&amp;").replace(/"/g, "&quot;");
     return htmlResponse(`<!DOCTYPE html><html><body>
       <h1>Mock provider consent</h1>
       <p>This local mock stands in for the real provider.</p>
-      <p><a href="${target.toString()}">Approve read access</a></p>
+      <p><a href="${href}">Approve read access</a></p>
     </body></html>`);
   }
   if ((path.endsWith("/token") || path.endsWith("/revoke")) && request.method === "POST") {
@@ -1001,7 +1022,7 @@ async function handleRequest(request, env, fetchImpl = fetch, originFetch = fetc
     }
   }
   if (path.startsWith("/connect/mock/")) {
-    if (!mockEnabled(env)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
+    if (!mockEnabled(env, request.url)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
     return handleMockProvider(request);
   }
   if (path === "/connect/health") {
@@ -1013,31 +1034,20 @@ async function handleRequest(request, env, fetchImpl = fetch, originFetch = fetc
   }
   const cookies = parseCookies(request.headers.get("Cookie"));
   if (path === "/connect" && request.method === "GET") {
-    const { session: session2, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
-    const wrap = (response) => withSessionCookie(response, session2.rawId, origin, setCookie);
+    const session2 = await loadSession(env.DB, cookies[SESSION_COOKIE], now);
     const provider = parseProvider(url.searchParams.get("provider"));
     const notice = url.searchParams.get("notice") || void 0;
     const error = url.searchParams.get("error") || void 0;
     const partnership = url.searchParams.get("from") === "partnership";
-    if (provider && !notice && !error && providerReady(env, provider)) {
-      const start = new URL("/connect/start", origin);
-      start.searchParams.set("provider", provider);
-      if (provider === "cnh" && partnership) start.searchParams.set("from", "partnership");
-      const brand = url.searchParams.get("brand");
-      if (brand) start.searchParams.set("brand", brand);
-      return wrap(redirectResponse(start.pathname + start.search));
-    }
-    return wrap(
-      htmlResponse(
-        renderConnectPage(
-          await pageModel(env, session2, {
-            notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : void 0,
-            error: error === "denied" ? "Sign-in was cancelled." : error === "state" ? "This sign-in could not be verified. Start again from this page." : error === "config" ? "That connection is not available yet." : error === "failed" ? "The connection could not be completed." : void 0,
-            partnership,
-            focusProvider: provider,
-            returnLinks: partnership ? partnershipLinks(env) : void 0
-          })
-        )
+    return htmlResponse(
+      renderConnectPage(
+        await pageModel(env, session2, {
+          notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : void 0,
+          error: error === "denied" ? "Sign-in was cancelled." : error === "state" ? "This sign-in could not be verified. Start again from this page." : error === "config" ? "That connection is not available yet." : error === "failed" ? "The connection could not be completed." : void 0,
+          partnership,
+          focusProvider: provider,
+          returnLinks: partnership ? partnershipLinks(env) : void 0
+        })
       )
     );
   }
@@ -1047,6 +1057,7 @@ async function handleRequest(request, env, fetchImpl = fetch, originFetch = fetc
     const provider = parseProvider(url.searchParams.get("provider"));
     if (!provider) return wrap(htmlResponse(renderMessagePage("Unknown provider", "Choose John Deere or CNH FieldOps."), 400));
     if (!providerReady(env, provider)) return wrap(redirectResponse("/connect?error=config"));
+    if (mockEnabled(env) && !mockEnabled(env, request.url)) return wrap(redirectResponse("/connect?error=config"));
     const runtime = runtimeFor(env, provider);
     const pkce = runtime.usePkce ? await pkcePair() : { verifier: "", challenge: "" };
     const state = randomToken(24);
@@ -1091,6 +1102,15 @@ async function handleRequest(request, env, fetchImpl = fetch, originFetch = fetc
       if (pending?.pending_org_connection) {
         await setPendingOrgConnection(env.DB, pending.id, session.idHash, false, now);
         logEvent("deere_org_connection_return", { provider: "deere" });
+        try {
+          const connectionsUrl = await findDeereConnectionsUrl(env, fetchImpl, deereRuntime(env), pending);
+          if (connectionsUrl) {
+            await setPendingOrgConnection(env.DB, pending.id, session.idHash, true, now);
+            return redirectResponse("/connect/check?provider=deere");
+          }
+        } catch {
+          logEvent("deere_org_connection_recheck_failed", { provider: "deere" });
+        }
         return redirectResponse("/connect?notice=connected");
       }
       return htmlResponse(

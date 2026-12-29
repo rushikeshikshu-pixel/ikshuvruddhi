@@ -3,7 +3,7 @@
   "name": "cane-os-connect",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-29",
-  "workers_dev": true,
+  "workers_dev": false,
   "triggers": {
     "crons": ["17 * * * *"]
   },

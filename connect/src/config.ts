@@ -62,8 +62,21 @@ export function providerReady(env: AppEnv, provider: ProviderId): boolean {
   return provider === "deere" ? deereReady(env) : cnhReady(env);
 }
 
-export function mockEnabled(env: AppEnv): boolean {
-  return (env.MOCK_PROVIDERS || "").trim() === "1";
+export function isLocalHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+export function mockEnabled(env: AppEnv, requestUrl?: string): boolean {
+  if ((env.MOCK_PROVIDERS || "").trim() !== "1") return false;
+  try {
+    const publicHost = new URL(env.PUBLIC_ORIGIN).hostname;
+    if (!isLocalHost(publicHost)) return false;
+    if (requestUrl && !isLocalHost(new URL(requestUrl).hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function cnhUsesPkce(env: AppEnv): boolean {

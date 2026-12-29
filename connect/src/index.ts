@@ -118,7 +118,7 @@ export async function handleRequest(
   }
 
   if (path.startsWith("/connect/mock/")) {
-    if (!mockEnabled(env)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
+    if (!mockEnabled(env, request.url)) return htmlResponse(renderMessagePage("Not found", "Mock providers are disabled."), 404);
     return handleMockProvider(request);
   }
 
@@ -133,22 +133,12 @@ export async function handleRequest(
   const cookies = parseCookies(request.headers.get("Cookie"));
 
   if (path === "/connect" && request.method === "GET") {
-    const { session, setCookie } = await loadOrCreateSession(env.DB, cookies[SESSION_COOKIE], now);
-    const wrap = (response: Response) => withSessionCookie(response, session.rawId, origin, setCookie);
+    const session = await loadSession(env.DB, cookies[SESSION_COOKIE], now);
     const provider = parseProvider(url.searchParams.get("provider"));
     const notice = url.searchParams.get("notice") || undefined;
     const error = url.searchParams.get("error") || undefined;
     const partnership = url.searchParams.get("from") === "partnership";
-    if (provider && !notice && !error && providerReady(env, provider)) {
-      const start = new URL("/connect/start", origin);
-      start.searchParams.set("provider", provider);
-      if (provider === "cnh" && partnership) start.searchParams.set("from", "partnership");
-      const brand = url.searchParams.get("brand");
-      if (brand) start.searchParams.set("brand", brand);
-      return wrap(redirectResponse(start.pathname + start.search));
-    }
-    return wrap(
-      htmlResponse(
+    return htmlResponse(
         renderConnectPage(
           await pageModel(env, session, {
             notice: notice === "connected" ? "Account connected." : notice === "disconnected" ? "Disconnected." : undefined,
@@ -167,7 +157,6 @@ export async function handleRequest(
             returnLinks: partnership ? partnershipLinks(env) : undefined,
           }),
         ),
-      ),
     );
   }
 
@@ -177,6 +166,7 @@ export async function handleRequest(
     const provider = parseProvider(url.searchParams.get("provider"));
     if (!provider) return wrap(htmlResponse(renderMessagePage("Unknown provider", "Choose John Deere or CNH FieldOps."), 400));
     if (!providerReady(env, provider)) return wrap(redirectResponse("/connect?error=config"));
+    if (mockEnabled(env) && !mockEnabled(env, request.url)) return wrap(redirectResponse("/connect?error=config"));
     const runtime = runtimeFor(env, provider);
     const pkce = runtime.usePkce ? await pkcePair() : { verifier: "", challenge: "" };
     const state = randomToken(24);
@@ -224,6 +214,15 @@ export async function handleRequest(
       if (pending?.pending_org_connection) {
         await setPendingOrgConnection(env.DB, pending.id, session.idHash, false, now);
         logEvent("deere_org_connection_return", { provider: "deere" });
+        try {
+          const connectionsUrl = await findDeereConnectionsUrl(env, fetchImpl, deereRuntime(env), pending);
+          if (connectionsUrl) {
+            await setPendingOrgConnection(env.DB, pending.id, session.idHash, true, now);
+            return redirectResponse("/connect/check?provider=deere");
+          }
+        } catch {
+          logEvent("deere_org_connection_recheck_failed", { provider: "deere" });
+        }
         return redirectResponse("/connect?notice=connected");
       }
       return htmlResponse(

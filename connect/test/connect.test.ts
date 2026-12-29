@@ -31,15 +31,12 @@ function cookieFrom(response: Response): string {
 }
 
 async function start(appEnv: AppEnv, provider: string, extra = "") {
-  const first = await handleRequest(new Request(`https://ikshuintelligence.com/connect${extra}`), appEnv, fetch);
-  const cookie = cookieFrom(first);
   const started = await handleRequest(
-    new Request(`https://ikshuintelligence.com/connect/start?provider=${provider}${extra}`, {
-      headers: { Cookie: cookie },
-    }),
+    new Request(`https://ikshuintelligence.com/connect/start?provider=${provider}${extra}`),
     appEnv,
     fetch,
   );
+  const cookie = cookieFrom(started);
   return { cookie, started, location: started.headers.get("Location") || "" };
 }
 
@@ -71,25 +68,49 @@ describe("connect page", () => {
     expect(html).toContain("This provider is not available yet");
     expect(html).not.toContain("CNH_CLIENT_SECRET");
     const deere = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect/start?provider=deere", { headers: { Cookie: cookieFrom(page) } }),
+      new Request("https://ikshuintelligence.com/connect/start?provider=deere"),
       appEnv,
     );
     expect(deere.headers.get("Location")).toContain("signin.johndeere.com");
     const cnh = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect/start?provider=cnh", { headers: { Cookie: cookieFrom(page) } }),
+      new Request("https://ikshuintelligence.com/connect/start?provider=cnh"),
       appEnv,
     );
     expect(cnh.headers.get("Location")).toBe("/connect?error=config");
   });
 
-  it("starts OAuth from a provider query and passes unrelated prefixed paths through", async () => {
-    const appEnv = env();
-    const started = await handleRequest(new Request("https://ikshuintelligence.com/connect?provider=deere"), appEnv);
-    expect(started.status).toBe(303);
-    expect(started.headers.get("Location")).toBe("/connect/start?provider=deere");
+  it("does not auto-start OAuth or write a session on an anonymous connect visit", async () => {
+    const db = new MemoryD1();
+    const appEnv = env(db);
+    const page = await handleRequest(new Request("https://ikshuintelligence.com/connect?provider=deere"), appEnv);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("Set-Cookie")).toBeNull();
+    expect(db.sessions.size).toBe(0);
+    const html = await page.text();
+    expect(html).toContain("/connect/start?provider=deere");
+    const denied = await handleRequest(new Request("https://ikshuintelligence.com/connect?provider=deere&error=denied"), appEnv);
+    expect(denied.status).toBe(200);
+    expect(await denied.text()).toContain("Sign-in was cancelled.");
+    const disabled = await handleRequest(
+      new Request("https://ikshuintelligence.com/connect?provider=cnh"),
+      env(new MemoryD1(), { CNH_CLIENT_SECRET: "" }),
+    );
+    expect(disabled.status).toBe(200);
+    expect(await disabled.text()).toContain("This provider is not available yet");
+  });
+
+  it("keeps mock providers off a production host even if MOCK_PROVIDERS is set", async () => {
+    const appEnv = env(new MemoryD1(), { MOCK_PROVIDERS: "1" });
+    const started = await handleRequest(new Request("https://ikshuintelligence.com/connect/start?provider=deere"), appEnv);
+    expect(started.headers.get("Location")).toContain("https://signin.johndeere.com/");
+    const mock = await handleRequest(new Request("https://ikshuintelligence.com/connect/mock/deere/authorize"), appEnv);
+    expect(mock.status).toBe(404);
+  });
+
+  it("passes unrelated prefixed paths through", async () => {
     const passed = await handleRequest(
       new Request("https://ikshuintelligence.com/connection"),
-      appEnv,
+      env(),
       fetch,
       async () => new Response("pages-origin", { status: 200 }),
     );
@@ -98,15 +119,21 @@ describe("connect page", () => {
 });
 
 describe("OAuth state", () => {
-  it("rejects a callback with no state", async () => {
+  it("rejects a callback with no state and does not exchange the code", async () => {
     const appEnv = env();
-    const page = await handleRequest(new Request("https://ikshuintelligence.com/connect"), appEnv);
-    const cookie = cookieFrom(page);
+    const started = await handleRequest(new Request("https://ikshuintelligence.com/connect/start?provider=cnh"), appEnv);
+    const cookie = cookieFrom(started);
+    let tokenCalls = 0;
     const response = await handleRequest(
       new Request("https://ikshuintelligence.com/callback?code=abc", { headers: { Cookie: cookie } }),
       appEnv,
+      mockFetch(async () => {
+        tokenCalls += 1;
+        return Response.json({ access_token: "should-not-run" });
+      }),
     );
     expect(response.headers.get("Location")).toBe("/connect?error=state");
+    expect(tokenCalls).toBe(0);
   });
 
   it("rejects reused or foreign state", async () => {
@@ -243,17 +270,11 @@ describe("provider flows", () => {
 
   it("completes CNH OAuth and stays on connect when the brand is unknown", async () => {
     const appEnv = env();
-    const first = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect?from=partnership"),
-      appEnv,
-    );
-    const cookie = cookieFrom(first);
     const started = await handleRequest(
-      new Request("https://ikshuintelligence.com/connect/start?provider=cnh&from=partnership", {
-        headers: { Cookie: cookie },
-      }),
+      new Request("https://ikshuintelligence.com/connect/start?provider=cnh&from=partnership"),
       appEnv,
     );
+    const cookie = cookieFrom(started);
     const location = started.headers.get("Location") || "";
     expect(location).toContain("https://identity.cnhind.com/authorize");
     expect(location).toContain("audience=");

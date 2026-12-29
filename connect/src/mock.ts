@@ -7,13 +7,22 @@ export async function handleMockProvider(request: Request): Promise<Response> {
   if (path.endsWith("/authorize") && request.method === "GET") {
     const redirectUri = url.searchParams.get("redirect_uri") || "";
     const state = url.searchParams.get("state") || "";
-    const target = new URL(redirectUri);
+    let target: URL;
+    try {
+      target = new URL(redirectUri);
+    } catch {
+      return htmlResponse("Invalid mock redirect.", 400);
+    }
+    if (target.origin !== url.origin || target.pathname !== "/callback") {
+      return htmlResponse("Invalid mock redirect.", 400);
+    }
     target.searchParams.set("code", "mock-code");
     target.searchParams.set("state", state);
+    const href = target.toString().replace(/&/g, "&amp;").replace(/"/g, "&quot;");
     return htmlResponse(`<!DOCTYPE html><html><body>
       <h1>Mock provider consent</h1>
       <p>This local mock stands in for the real provider.</p>
-      <p><a href="${target.toString()}">Approve read access</a></p>
+      <p><a href="${href}">Approve read access</a></p>
     </body></html>`);
   }
 
